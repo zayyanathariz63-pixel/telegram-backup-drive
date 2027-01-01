@@ -2,11 +2,14 @@ package id.tmpa.telegramautobackup
 
 import android.app.Application
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import id.tmpa.telegramautobackup.data.db.QueueCounts
 import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
 import id.tmpa.telegramautobackup.data.migration.RestoreBackupResult
+import id.tmpa.telegramautobackup.data.recovery.RecoveryApplyResult
+import id.tmpa.telegramautobackup.data.recovery.RecoveryPreviewState
 import id.tmpa.telegramautobackup.data.settings.BackupNetworkMode
 import id.tmpa.telegramautobackup.data.settings.BackupSettings
 import id.tmpa.telegramautobackup.domain.SmartBackupPolicy
@@ -60,6 +63,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _lastRestoreReport = MutableStateFlow<RestoreBackupResult?>(null)
     val lastRestoreReport: StateFlow<RestoreBackupResult?> = _lastRestoreReport.asStateFlow()
+
+    private val _recoveryPreview = MutableStateFlow<RecoveryPreviewState?>(null)
+    val recoveryPreview: StateFlow<RecoveryPreviewState?> = _recoveryPreview.asStateFlow()
+
+    private val _lastRecoveryResult = MutableStateFlow<RecoveryApplyResult?>(null)
+    val lastRecoveryResult: StateFlow<RecoveryApplyResult?> = _lastRecoveryResult.asStateFlow()
 
     init {
         tdManager.startIfReady()
@@ -136,6 +145,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _isBusy.value = false
             }
         }
+    }
+
+    fun prepareRecoveryFromJson(sourceUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBusy.value = true
+            _actionMessage.value = null
+            try {
+                val displayName = resolveDocumentDisplayName(sourceUri)
+                val preview = app.recoveryCenterManager.preparePreview(sourceUri, displayName)
+                _recoveryPreview.value = preview
+                _actionMessage.value =
+                    "Preview pemulihan siap (belum ada perubahan database). Periksa ringkasan lalu pilih Konfirmasi Pemulihan atau Batalkan."
+            } catch (t: Throwable) {
+                _recoveryPreview.value = null
+                _actionMessage.value = "Gagal membaca JSON pemulihan: ${t.message ?: "format tidak valid"}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun confirmRecoveryPreview() {
+        val preview = _recoveryPreview.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBusy.value = true
+            _actionMessage.value = null
+            try {
+                val result = app.recoveryCenterManager.confirmRecovery(preview)
+                _recoveryPreview.value = null
+                _lastRecoveryResult.value = result
+                refreshEstimatedBackupSize()
+                val current = settingsRepo.current()
+                val networkAllowed = app.networkMonitor.isAllowed(current.networkMode)
+                if (!current.isPaused && networkAllowed && result.enqueuedPending > 0) {
+                    BackupScheduler.enqueueImmediateUpload(app, current.networkMode)
+                }
+                _actionMessage.value =
+                    "Pemulihan JSON selesai: ${result.markedUploadedNew + result.promotedToUploaded} ditandai UPLOADED, " +
+                        "${result.enqueuedPending} masuk antrean PENDING, " +
+                        "${result.protectedAlreadyUploaded} UPLOADED tetap terlindungi, " +
+                        "${result.protectedCurrentlyUploading} UPLOADING tidak diubah, " +
+                        "${result.keptAmbiguousCount} file ambigu dilewati dari penandaan otomatis."
+            } catch (t: Throwable) {
+                _actionMessage.value = "Pemulihan gagal dan di-rollback (database aman): ${t.message ?: "kesalahan tidak diketahui"}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun cancelRecoveryPreview() {
+        _recoveryPreview.value = null
+        _actionMessage.value = "Pemulihan dibatalkan. Tidak ada perubahan pada database."
+    }
+
+    private fun resolveDocumentDisplayName(uri: Uri): String {
+        return runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (col >= 0 && cursor.moveToFirst()) cursor.getString(col) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "recovery-list.json"
     }
 
     fun refreshPermissions() {

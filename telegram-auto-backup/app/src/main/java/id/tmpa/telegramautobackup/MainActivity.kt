@@ -92,6 +92,8 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val estimatedBackupBytes by viewModel.estimatedBackupBytes.collectAsStateWithLifecycle()
     val lastRestoreReport by viewModel.lastRestoreReport.collectAsStateWithLifecycle()
+    val recoveryPreview by viewModel.recoveryPreview.collectAsStateWithLifecycle()
+    val lastRecoveryResult by viewModel.lastRecoveryResult.collectAsStateWithLifecycle()
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip")
@@ -106,6 +108,14 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
     ) { uri ->
         if (uri != null) {
             viewModel.restoreBackupData(uri)
+        }
+    }
+
+    val importRecoveryJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.prepareRecoveryFromJson(uri)
         }
     }
 
@@ -216,19 +226,26 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
 
         item {
             val defaultName = remember {
-                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
-                "telegram-auto-backup-$stamp.zip"
+                val stamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                "telegram-backup-$stamp.zip"
             }
             DataMigrationSettingsCard(
                 settings = settings,
                 counts = queueCounts,
                 estimatedBackupBytes = estimatedBackupBytes,
                 lastRestoreReport = lastRestoreReport,
+                recoveryPreview = recoveryPreview,
+                lastRecoveryResult = lastRecoveryResult,
                 isBusy = isBusy,
                 onExportClick = { exportBackupLauncher.launch(defaultName) },
                 onRestoreClick = {
                     restoreBackupLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
-                }
+                },
+                onImportJsonClick = {
+                    importRecoveryJsonLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                },
+                onConfirmRecoveryClick = viewModel::confirmRecoveryPreview,
+                onCancelRecoveryClick = viewModel::cancelRecoveryPreview
             )
         }
 
@@ -861,9 +878,14 @@ private fun DataMigrationSettingsCard(
     counts: QueueCounts,
     estimatedBackupBytes: Long,
     lastRestoreReport: id.tmpa.telegramautobackup.data.migration.RestoreBackupResult?,
+    recoveryPreview: id.tmpa.telegramautobackup.data.recovery.RecoveryPreviewState?,
+    lastRecoveryResult: id.tmpa.telegramautobackup.data.recovery.RecoveryApplyResult?,
     isBusy: Boolean,
     onExportClick: () -> Unit,
-    onRestoreClick: () -> Unit
+    onRestoreClick: () -> Unit,
+    onImportJsonClick: () -> Unit,
+    onConfirmRecoveryClick: () -> Unit,
+    onCancelRecoveryClick: () -> Unit
 ) {
     val dateFormat = remember { SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault()) }
     val unfinished = counts.pending + counts.uploading + counts.failed
@@ -874,9 +896,14 @@ private fun DataMigrationSettingsCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "Settings · Migrasi & Backup Data",
+                text = "Recovery Center",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = "Cadangkan database antrean aplikasi atau pulihkan status media yang sudah terunggah dari daftar JSON Telegram Drive (bekerja 100% offline).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
                 text = "Estimasi ukuran backup: ${formatBytes(estimatedBackupBytes)}",
@@ -931,21 +958,133 @@ private fun DataMigrationSettingsCard(
                     enabled = !isBusy,
                     onClick = onExportClick
                 ) {
-                    Text("Export Backup Data")
+                    Text("Download File Cadangan")
+                }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isBusy,
+                    onClick = onImportJsonClick
+                ) {
+                    Text("Impor Daftar Media JSON")
                 }
                 OutlinedButton(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !isBusy,
                     onClick = onRestoreClick
                 ) {
-                    Text("Restore Backup Data")
+                    Text("Restore File Cadangan ZIP")
                 }
+            }
+
+            if (recoveryPreview != null) {
+                val plan = recoveryPreview.plan
+                HorizontalDivider()
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Preview Pemulihan (${recoveryPreview.sourceDisplayName})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Total file JSON: ${plan.totalJsonEntries} (unik valid: ${plan.uniqueValidJsonEntries}, duplikat: ${plan.duplicateJsonEntriesCount})",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            text = "File lokal yang cocok (kandidat UPLOADED): ${plan.matchedCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (plan.alreadyUploadedProtectedCount > 0 || plan.currentlyUploadingProtectedCount > 0) {
+                            Text(
+                                text = "Dilindungi: ${plan.alreadyUploadedProtectedCount} sudah UPLOADED · ${plan.currentlyUploadingProtectedCount} sedang UPLOADING",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = "Belum ditemukan di lokal: ${plan.notFoundCount}" +
+                                if (plan.sizeMismatchCount > 0) " · Ukuran berbeda (tidak ditandai UPLOADED): ${plan.sizeMismatchCount}" else "",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            text = "File ambigu (duplikat nama & ukuran): ${plan.ambiguousEntryCount} entri (${plan.ambiguousItems.size} file lokal)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (plan.ambiguousEntryCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Entri JSON invalid: ${plan.invalidJsonEntriesCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (plan.invalidJsonEntriesCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "File lokal tidak ada dalam JSON: ${plan.localNotInJsonCount}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (plan.invalidSamples.isNotEmpty()) {
+                            Text(
+                                text = "Contoh invalid: " + plan.invalidSamples.joinToString("; ") { "#${it.index + 1} ${it.reason}" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "Belum ada perubahan database. File ambigu dan ukuran berbeda tidak akan ditandai UPLOADED secara otomatis.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !isBusy,
+                                onClick = onConfirmRecoveryClick
+                            ) {
+                                Text("Konfirmasi Pemulihan")
+                            }
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !isBusy,
+                                onClick = onCancelRecoveryClick
+                            ) {
+                                Text("Batalkan")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (lastRecoveryResult != null) {
+                HorizontalDivider()
+                Text(
+                    text = "Hasil Pemulihan JSON: baru UPLOADED=${lastRecoveryResult.markedUploadedNew}, " +
+                        "dipromosikan=${lastRecoveryResult.promotedToUploaded}, " +
+                        "PENDING baru=${lastRecoveryResult.enqueuedPending}, " +
+                        "dilindungi UPLOADED=${lastRecoveryResult.protectedAlreadyUploaded}, " +
+                        "dilindungi UPLOADING=${lastRecoveryResult.protectedCurrentlyUploading}, " +
+                        "ambigu dilewati=${lastRecoveryResult.keptAmbiguousCount}, " +
+                        "ukuran beda=${lastRecoveryResult.sizeMismatchCount}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
 
             if (lastRestoreReport != null) {
                 HorizontalDivider()
                 Text(
-                    text = "Laporan Restore (schema v${lastRestoreReport.sourceSchemaVersion}): " +
+                    text = "Laporan Restore ZIP (schema v${lastRestoreReport.sourceSchemaVersion}): " +
                         "UPLOADED=${lastRestoreReport.uploadedAfterRestore}, " +
                         "PENDING=${lastRestoreReport.pendingAfterRestore}, " +
                         "FAILED=${lastRestoreReport.failedAfterRestore}, " +
@@ -958,10 +1097,10 @@ private fun DataMigrationSettingsCard(
 
             HorizontalDivider()
             Text(
-                text = "Peringatan sebelum uninstall/migrasi: selalu Export Backup Data dan pastikan status TERVERIFIKASI terlebih dahulu. " +
-                    "Uninstall menghapus database lokal, kunci Keystore, dan sesi TDLib (perlu login ulang Telegram), " +
-                    "sementara foto/video asli di Gallery dan media yang sudah terkirim ke Saved Messages tetap aman. " +
-                    "Password, API Hash, token, dan kunci Keystore tidak pernah disertakan dalam file backup.",
+                text = "Peringatan keamanan migrasi: selalu Download File Cadangan dan pastikan status TERVERIFIKASI. " +
+                    "Ekspor tidak menyertakan password, API Hash, token, kunci Keystore, maupun sesi TDLib. " +
+                    "Jangan menghapus atau uninstall aplikasi lama sebelum strategi migrasi selesai diuji; " +
+                    "foto/video asli di Gallery dan media yang sudah terkirim ke Saved Messages tetap aman.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

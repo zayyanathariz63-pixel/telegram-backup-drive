@@ -328,4 +328,27 @@ interface UploadQueueDao {
         remoteMessageId: Long?,
         nowMillis: Long
     ): Int
+
+    /**
+     * Dipakai oleh Recovery Center (impor JSON):
+     * hanya mempromosikan item ke UPLOADED jika status saat ini bukan UPLOADED dan bukan UPLOADING,
+     * serta tidak pernah menghapus dedupKey maupun data TDLib yang sudah ada.
+     */
+    @Query(
+        """
+        UPDATE upload_queue
+        SET status = 'UPLOADED',
+            uploadedBytes = sizeBytes,
+            errorCategory = NULL,
+            lastError = NULL,
+            nextRetryAtMillis = 0,
+            updatedAtMillis = :nowMillis
+        WHERE dedupKey = :dedupKey
+          AND status NOT IN ('UPLOADED', 'UPLOADING')
+        """
+    )
+    suspend fun markRecoveredUploadedIfSafe(
+        dedupKey: String,
+        nowMillis: Long
+    ): Int
 }

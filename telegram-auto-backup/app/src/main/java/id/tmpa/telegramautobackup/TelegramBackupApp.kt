@@ -3,6 +3,7 @@ package id.tmpa.telegramautobackup
 import android.app.Application
 import id.tmpa.telegramautobackup.data.db.AppDatabase
 import id.tmpa.telegramautobackup.data.migration.AppBackupManager
+import id.tmpa.telegramautobackup.data.recovery.RecoveryCenterManager
 import id.tmpa.telegramautobackup.data.settings.BackupSettingsRepository
 import id.tmpa.telegramautobackup.domain.SmartBackupPolicy
 import id.tmpa.telegramautobackup.security.SecureKeyStore
@@ -39,6 +40,9 @@ class TelegramBackupApp : Application() {
     lateinit var appBackupManager: AppBackupManager
         private set
 
+    lateinit var recoveryCenterManager: RecoveryCenterManager
+        private set
+
     lateinit var networkMonitor: NetworkMonitor
         private set
 
@@ -53,6 +57,7 @@ class TelegramBackupApp : Application() {
         tdClientManager = TdClientManager(this, secureKeyStore)
         mediaScanRepository = MediaScanRepository(this, database, settingsRepository)
         appBackupManager = AppBackupManager(this, database, settingsRepository)
+        recoveryCenterManager = RecoveryCenterManager(this, database)
         BackupNotificationHelper.ensureChannel(this)
 
         networkMonitor = NetworkMonitor(this) { previous, current ->

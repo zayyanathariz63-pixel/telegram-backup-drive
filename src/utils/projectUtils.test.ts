@@ -279,4 +279,47 @@ test('Data Migration and strict persistent signing invariants are enforced', () 
   assert.ok(byPath('app/src/test/java/id/tmpa/telegramautobackup/BackupArchiveFormatTest.kt').includes('decideMergeAction_neverDowngradesUploadedAndPromotesLocalWhenIncomingUploaded'));
 });
 
+test('Recovery Center invariants are enforced without breaking existing migration/signing config', () => {
+  const byPath = (rel: string) => {
+    const file = PROJECT_FILES.find((f) => f.path === rel);
+    assert.ok(file, `Missing file: ${rel}`);
+    return file.content;
+  };
+
+  const models = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/recovery/RecoveryJsonModels.kt');
+  assert.ok(models.includes('RecoveryJsonParser'));
+  assert.ok(models.includes('RecoveryMatchPlanner'));
+  assert.ok(models.includes('MATCHED_UPLOADED'));
+  assert.ok(models.includes('AMBIGUOUS'));
+  assert.ok(models.includes('SIZE_MISMATCH'));
+  assert.ok(models.includes('NOT_FOUND'));
+  assert.ok(!models.includes('android.net.'), 'Recovery JSON/matching logic must stay pure & offline');
+
+  const manager = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/recovery/RecoveryCenterManager.kt');
+  assert.ok(manager.includes('preparePreview('));
+  assert.ok(manager.includes('confirmRecovery('));
+  assert.ok(manager.includes('database.withTransaction'));
+  assert.ok(manager.includes('markRecoveredUploadedIfSafe('));
+  assert.ok(!manager.includes('.delete('), 'Recovery must never delete local files');
+  assert.ok(!manager.includes('contentResolver.delete'), 'Recovery must never delete MediaStore rows');
+
+  const dao = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/UploadQueueDao.kt');
+  assert.ok(dao.includes("status NOT IN ('UPLOADED', 'UPLOADING')"));
+
+  const mainActivity = byPath('app/src/main/java/id/tmpa/telegramautobackup/MainActivity.kt');
+  assert.ok(mainActivity.includes('telegram-backup-$stamp.zip'));
+  assert.ok(mainActivity.includes('Download File Cadangan'));
+  assert.ok(mainActivity.includes('Impor Daftar Media JSON'));
+  assert.ok(mainActivity.includes('Konfirmasi Pemulihan'));
+  assert.ok(mainActivity.includes('Batalkan'));
+  assert.ok(mainActivity.includes('Preview Pemulihan'));
+  assert.ok(mainActivity.includes('Recovery Center'));
+
+  const unitTest = byPath('app/src/test/java/id/tmpa/telegramautobackup/RecoveryJsonMatchingTest.kt');
+  assert.ok(unitTest.includes('buildPlan_neverMarksSameNameDifferentSizeAsUploaded'));
+  assert.ok(unitTest.includes('buildPlan_marksDuplicateLocalNameAndSizeAsAmbiguousAndNeverAutoUploads'));
+  assert.ok(unitTest.includes('buildPlan_protectsAlreadyUploadedAndCurrentlyUploadingRows'));
+});
+
+
 
