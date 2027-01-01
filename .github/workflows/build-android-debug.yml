@@ -38,6 +38,7 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           MISSING=""
           [ -z "$KEYSTORE_B64" ] && MISSING="$MISSING ANDROID_SIGNING_KEYSTORE_BASE64"
           [ -z "$KEYSTORE_PASSWORD" ] && MISSING="$MISSING ANDROID_SIGNING_STORE_PASSWORD"
@@ -47,7 +48,19 @@ jobs:
             echo "::error::Build dihentikan: GitHub Secrets persistent signing belum lengkap:$MISSING. Fallback ke debug.keystore bawaan Android DILARANG."
             exit 1
           fi
-          echo "Seluruh nama GitHub Secrets persistent signing terdeteksi (nilai tidak ditampilkan)."
+          case "$KEY_ALIAS" in
+            *$'\n'*|*$'\r'*) echo "::warning::Secret ANDROID_SIGNING_KEY_ALIAS mengandung karakter newline/CR." ;;
+          esac
+          case "$KEY_ALIAS" in
+            [[:space:]]*|*[[:space:]]) echo "::warning::Secret ANDROID_SIGNING_KEY_ALIAS mengandung spasi di awal/akhir." ;;
+          esac
+          case "$KEYSTORE_PASSWORD" in
+            *$'\n'*|*$'\r'*) echo "::warning::Secret ANDROID_SIGNING_STORE_PASSWORD mengandung karakter newline/CR." ;;
+          esac
+          case "$KEY_PASSWORD" in
+            *$'\n'*|*$'\r'*) echo "::warning::Secret ANDROID_SIGNING_KEY_PASSWORD mengandung karakter newline/CR." ;;
+          esac
+          echo "Seluruh 4 GitHub Secrets persistent signing terdeteksi (nilai tidak ditampilkan)."
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -64,18 +77,105 @@ jobs:
         run: |
           set -euo pipefail
           KEYSTORE_FILE="${RUNNER_TEMP}/persistent-signing.jks"
-          printf '%s' "$KEYSTORE_B64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_FILE"
-          chmod 600 "$KEYSTORE_FILE"
+          DECODE_ERR="${RUNNER_TEMP}/keystore-decode.err"
+          LIST_OUT="${RUNNER_TEMP}/keytool-list.out"
+          ALIAS_OUT="${RUNNER_TEMP}/keytool-alias.out"
 
-          EXPECTED_SHA256="$(
-            keytool -list -v \
-              -keystore "$KEYSTORE_FILE" \
-              -storepass:env KEYSTORE_PASSWORD \
-              -alias "$KEY_ALIAS" \
-              | awk -F'SHA256:[[:space:]]*' '/SHA256:/ {gsub(/:/, "", $2); print tolower($2); exit}'
+          cleanup_diag() {
+            rm -f "$DECODE_ERR" "$LIST_OUT" "$ALIAS_OUT"
+          }
+          trap cleanup_diag EXIT
+
+          print_redacted() {
+            python3 - "$1" <<'PY'
+          import os, sys
+          with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+              data = f.read()
+          for env_name in ("KEYSTORE_PASSWORD", "KEYSTORE_B64"):
+              secret = os.environ.get(env_name, "")
+              if secret:
+                  data = data.replace(secret, "[REDACTED]")
+          print(data.rstrip())
+          PY
+          }
+
+          # 1. Decode Base64 & pastikan file keystore tidak kosong
+          decode_rc=0
+          printf '%s' "$KEYSTORE_B64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_FILE" 2> "$DECODE_ERR" || decode_rc=$?
+          chmod 600 "$KEYSTORE_FILE" 2>/dev/null || true
+
+          if [ "$decode_rc" -ne 0 ] || [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::[1/4] Gagal decode ANDROID_SIGNING_KEYSTORE_BASE64 atau file hasil decode kosong (exit code: $decode_rc)."
+            if [ -s "$DECODE_ERR" ]; then
+              echo "--- Diagnostik base64 (aman) ---"
+              print_redacted "$DECODE_ERR"
+            fi
+            rm -f "$KEYSTORE_FILE"
+            exit 1
+          fi
+          DECODED_BYTES="$(wc -c < "$KEYSTORE_FILE" | tr -d '[:space:]')"
+          echo "[1/4] OK: File keystore hasil decode tidak kosong ($DECODED_BYTES bytes)."
+
+          # 2. Pastikan keystore dapat dibuka dengan password (tanpa filter alias dulu)
+          list_rc=0
+          keytool -list \
+            -J-Duser.language=en -J-Duser.country=US \
+            -keystore "$KEYSTORE_FILE" \
+            -storepass:env KEYSTORE_PASSWORD \
+            > "$LIST_OUT" 2>&1 || list_rc=$?
+
+          if [ "$list_rc" -ne 0 ]; then
+            echo "::error::[2/4] Gagal membuka keystore dengan ANDROID_SIGNING_STORE_PASSWORD (keytool exit code: $list_rc)."
+            echo "--- Diagnostik keytool -list (redacted) ---"
+            print_redacted "$LIST_OUT"
+            rm -f "$KEYSTORE_FILE"
+            exit 1
+          fi
+          echo "[2/4] OK: Keystore berhasil dibuka dengan password."
+
+          # 3. Pastikan alias dapat ditemukan & tampilkan detail sertifikat ke file sementara
+          alias_rc=0
+          keytool -list -v \
+            -J-Duser.language=en -J-Duser.country=US \
+            -keystore "$KEYSTORE_FILE" \
+            -storepass:env KEYSTORE_PASSWORD \
+            -alias "$KEY_ALIAS" \
+            > "$ALIAS_OUT" 2>&1 || alias_rc=$?
+
+          if [ "$alias_rc" -ne 0 ]; then
+            echo "::error::[3/4] Alias tidak ditemukan atau gagal dibaca dari keystore (keytool exit code: $alias_rc, panjang alias: ${#KEY_ALIAS})."
+            echo "--- Diagnostik keytool -list -v -alias (redacted) ---"
+            print_redacted "$ALIAS_OUT"
+            echo "--- Ringkasan daftar entry keystore (non-rahasia) ---"
+            print_redacted "$LIST_OUT"
+            rm -f "$KEYSTORE_FILE"
+            exit 1
+          fi
+          echo "[3/4] OK: Alias ditemukan di dalam keystore."
+
+          # 4. Parse SHA-256 sertifikat langsung dari file sementara (tanpa pipe ke keytool / awk exit)
+          EXPECTED_SHA256="$(python3 - "$ALIAS_OUT" <<'PY'
+          import re, sys
+          with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+              text = f.read()
+          fp_match = re.search(r"certificate fingerprints\s*:(.+)", text, re.IGNORECASE | re.DOTALL)
+          scope = fp_match.group(1) if fp_match else text
+          sha_match = re.search(
+              r"^\s*sha-?256(?:\s+digest)?\s*:\s*([0-9a-fA-F: \t]+?)\s*$",
+              scope,
+              re.IGNORECASE | re.MULTILINE,
+          )
+          if sha_match:
+              cleaned = re.sub(r"[^0-9a-fA-F]", "", sha_match.group(1)).lower()
+              if len(cleaned) == 64:
+                  print(cleaned)
+          PY
           )"
-          if [ -z "$EXPECTED_SHA256" ] || [ "${#EXPECTED_SHA256}" -ne 64 ]; then
-            echo "::error::Keystore persistent tidak valid atau alias/password tidak cocok."
+
+          if ! printf '%s' "$EXPECTED_SHA256" | grep -qE '^[0-9a-f]{64}$'; then
+            echo "::error::[4/4] SHA-256 sertifikat gagal dibaca atau format tidak valid dari output keytool."
+            echo "--- Diagnostik keytool -list -v (redacted) ---"
+            print_redacted "$ALIAS_OUT"
             rm -f "$KEYSTORE_FILE"
             exit 1
           fi
@@ -83,7 +183,7 @@ jobs:
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
           echo "EXPECTED_CERT_SHA256=$EXPECTED_SHA256" >> "$GITHUB_ENV"
           echo "using_persistent=true" >> "$GITHUB_OUTPUT"
-          echo "Persistent keystore valid. Expected signer SHA-256: $EXPECTED_SHA256"
+          echo "[4/4] OK: Persistent keystore valid. Expected signer SHA-256: $EXPECTED_SHA256"
 
       - name: Install native build dependencies
         run: |
