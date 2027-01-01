@@ -53,6 +53,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import id.tmpa.telegramautobackup.data.db.QueueCounts
+import id.tmpa.telegramautobackup.data.db.RecoveryReferenceCounts
 import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
 import id.tmpa.telegramautobackup.data.db.UploadStatus
 import id.tmpa.telegramautobackup.data.settings.BackupNetworkMode
@@ -94,6 +95,7 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
     val lastRestoreReport by viewModel.lastRestoreReport.collectAsStateWithLifecycle()
     val recoveryPreview by viewModel.recoveryPreview.collectAsStateWithLifecycle()
     val lastRecoveryResult by viewModel.lastRecoveryResult.collectAsStateWithLifecycle()
+    val recoveryReferenceCounts by viewModel.recoveryReferenceCounts.collectAsStateWithLifecycle()
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip")
@@ -236,6 +238,7 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
                 lastRestoreReport = lastRestoreReport,
                 recoveryPreview = recoveryPreview,
                 lastRecoveryResult = lastRecoveryResult,
+                referenceCounts = recoveryReferenceCounts,
                 isBusy = isBusy,
                 onExportClick = { exportBackupLauncher.launch(defaultName) },
                 onRestoreClick = {
@@ -881,6 +884,7 @@ private fun DataMigrationSettingsCard(
     lastRestoreReport: id.tmpa.telegramautobackup.data.migration.RestoreBackupResult?,
     recoveryPreview: id.tmpa.telegramautobackup.data.recovery.RecoveryPreviewState?,
     lastRecoveryResult: id.tmpa.telegramautobackup.data.recovery.RecoveryApplyResult?,
+    referenceCounts: RecoveryReferenceCounts,
     isBusy: Boolean,
     onExportClick: () -> Unit,
     onRestoreClick: () -> Unit,
@@ -953,6 +957,16 @@ private fun DataMigrationSettingsCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            if (referenceCounts.total > 0) {
+                Text(
+                    text = "Referensi JSON tersimpan: ${referenceCounts.total} " +
+                        "(terverifikasi: ${referenceCounts.verified}, NEEDS_REVIEW: ${referenceCounts.needsReview}, " +
+                        "uncertain: ${referenceCounts.uncertainSource}, duplikat potensial: ${referenceCounts.possibleDuplicates})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -982,9 +996,9 @@ private fun DataMigrationSettingsCard(
                     OutlinedTextField(
                         value = pastedJsonText,
                         onValueChange = { pastedJsonText = it },
-                        label = { Text("Tempel isi JSON daftar media") },
+                        label = { Text("Tempel isi JSON (files & uncertain)") },
                         placeholder = {
-                            Text("{\n  \"version\": 1,\n  \"files\": [\n    { \"file_name\": \"IMG_001.jpg\", \"file_size\": 2456789 }\n  ]\n}")
+                            Text("{\n  \"version\": 1,\n  \"files\": [],\n  \"uncertain\": [\n    { \"file_name\": \"Photo.jpg\", \"file_size\": null, \"displayed_size\": \"780.89 KB\" }\n  ]\n}")
                         },
                         minLines = 5,
                         maxLines = 10,
@@ -1037,13 +1051,22 @@ private fun DataMigrationSettingsCard(
                             fontWeight = FontWeight.Medium
                         )
                         Text(
-                            text = "Total file JSON: ${plan.totalJsonEntries} (unik valid: ${plan.uniqueValidJsonEntries}, duplikat: ${plan.duplicateJsonEntriesCount})",
+                            text = "Berhasil dibaca: ${plan.totalJsonEntries} entri (files: ${plan.exactFilesCount}, uncertain: ${plan.uncertainCount}, unik: ${plan.uniqueValidJsonEntries})",
                             style = MaterialTheme.typography.bodySmall
                         )
                         Text(
-                            text = "File lokal yang cocok (kandidat UPLOADED): ${plan.matchedCount}",
+                            text = "File lokal cocok eksak (kandidat UPLOADED): ${plan.matchedCount}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Perlu diperiksa (NEEDS_REVIEW): ${plan.needsReviewCount} · Duplikat potensial: ${plan.possibleDuplicatesCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (plan.needsReviewCount > 0 || plan.possibleDuplicatesCount > 0) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
                         )
                         if (plan.alreadyUploadedProtectedCount > 0 || plan.currentlyUploadingProtectedCount > 0) {
                             Text(
@@ -1071,9 +1094,31 @@ private fun DataMigrationSettingsCard(
                             text = "File lokal tidak ada dalam JSON: ${plan.localNotInJsonCount}",
                             style = MaterialTheme.typography.bodySmall
                         )
+                        if (plan.needsReviewEntries.isNotEmpty()) {
+                            Text(
+                                text = "Contoh NEEDS_REVIEW: " + plan.needsReviewEntries.take(5).joinToString(" | ") { eval ->
+                                    val e = eval.entry
+                                    val sizeInfo = when {
+                                        e.fileSizeBytes != null -> formatBytes(e.fileSizeBytes)
+                                        e.estimatedSizeBytes != null -> "${e.displayedSize ?: ""} (~${formatBytes(e.estimatedSizeBytes)} estimasi)".trim()
+                                        else -> "ukuran null"
+                                    }
+                                    val loc = listOfNotNull(
+                                        e.screenshot?.let { "ss$it" },
+                                        e.row?.let { "row$it" },
+                                        e.uploadDate
+                                    ).joinToString("/")
+                                    "${e.fileName} ($sizeInfo${if (loc.isNotEmpty()) ", $loc" else ""}: ${eval.reviewReason ?: e.reason ?: "perlu cek"})"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 5,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         if (plan.invalidSamples.isNotEmpty()) {
                             Text(
-                                text = "Contoh invalid: " + plan.invalidSamples.joinToString("; ") { "#${it.index + 1} ${it.reason}" },
+                                text = "Contoh invalid: " + plan.invalidSamples.joinToString("; ") { "[${it.sourceList}#${it.index + 1}] ${it.reason}" },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                                 maxLines = 3,
@@ -1081,7 +1126,7 @@ private fun DataMigrationSettingsCard(
                             )
                         }
                         Text(
-                            text = "Belum ada perubahan database. File ambigu dan ukuran berbeda tidak akan ditandai UPLOADED secara otomatis.",
+                            text = "Belum ada perubahan database. Data uncertain, ukuran estimasi, nama terpotong, ukuran berbeda, dan file ambigu tidak akan ditandai UPLOADED secara otomatis.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1111,13 +1156,15 @@ private fun DataMigrationSettingsCard(
             if (lastRecoveryResult != null) {
                 HorizontalDivider()
                 Text(
-                    text = "Hasil Pemulihan JSON: baru UPLOADED=${lastRecoveryResult.markedUploadedNew}, " +
+                    text = "Hasil Impor JSON: referensi disimpan=${lastRecoveryResult.savedReferencesCount}, " +
+                        "uncertain=${lastRecoveryResult.uncertainCount}, " +
+                        "duplikat potensial=${lastRecoveryResult.possibleDuplicatesCount}, " +
+                        "NEEDS_REVIEW=${lastRecoveryResult.needsReviewCount}, " +
+                        "UPLOADED baru=${lastRecoveryResult.markedUploadedNew}, " +
                         "dipromosikan=${lastRecoveryResult.promotedToUploaded}, " +
                         "PENDING baru=${lastRecoveryResult.enqueuedPending}, " +
                         "dilindungi UPLOADED=${lastRecoveryResult.protectedAlreadyUploaded}, " +
-                        "dilindungi UPLOADING=${lastRecoveryResult.protectedCurrentlyUploading}, " +
-                        "ambigu dilewati=${lastRecoveryResult.keptAmbiguousCount}, " +
-                        "ukuran beda=${lastRecoveryResult.sizeMismatchCount}.",
+                        "dilindungi UPLOADING=${lastRecoveryResult.protectedCurrentlyUploading}.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
                 )

@@ -1,16 +1,78 @@
 package id.tmpa.telegramautobackup.data.recovery
 
+import java.security.MessageDigest
+import kotlin.math.abs
+import kotlin.math.roundToLong
+
 /**
- * Model, parser JSON ketat, dan mesin Smart Recovery Matching murni (tanpa dependensi Android)
- * untuk Recovery Center Telegram Auto Backup.
+ * Model, parser JSON ketat, parser displayed_size (KB/MB/GB), dan mesin
+ * Smart Recovery Matching murni (tanpa dependensi Android/jaringan).
+ *
+ * Mendukung array "files", array "uncertain", dan objek opsional "metadata"
+ * termasuk hasil ekstraksi screenshot Telegram Drive.
  */
-data class RecoveryJsonEntry(
-    val fileName: String,
-    val fileSizeBytes: Long,
-    val uploadDate: String?
+enum class RecoverySourceList(val wireName: String) {
+    FILES("files"),
+    UNCERTAIN("uncertain")
+}
+
+enum class RecoveryReferenceStatus {
+    VERIFIED_REFERENCE,
+    NEEDS_REVIEW,
+    AMBIGUOUS,
+    MATCHED_UPLOADED
+}
+
+data class DisplayedSizeParseResult(
+    val estimatedBytes: Long,
+    val unit: String
 )
 
+data class RecoveryJsonMetadata(
+    val totalExtracted: Int?,
+    val totalUncertain: Int?,
+    val totalPossibleDuplicates: Int?
+)
+
+data class RecoveryJsonEntry(
+    val fileName: String,
+    val fileSizeBytes: Long?,
+    val estimatedSizeBytes: Long?,
+    val isSizeEstimated: Boolean,
+    val displayedSize: String?,
+    val uploadDate: String?,
+    val screenshot: Int?,
+    val row: Int?,
+    val reason: String?,
+    val sourceList: RecoverySourceList,
+    val isTruncatedName: Boolean,
+    val reviewStatus: RecoveryReferenceStatus,
+    val isPossibleDuplicate: Boolean = false
+) {
+    val effectiveSizeBytes: Long? get() = fileSizeBytes ?: estimatedSizeBytes
+
+    /**
+     * Kunci unik per baris impor sehingga dua file bernama sama (mis. "Photo.jpg")
+     * pada screenshot/row atau tanggal berbeda TIDAK pernah dianggap sebagai satu file yang sama.
+     */
+    fun computeReferenceKey(): String {
+        val raw = listOf(
+            sourceList.wireName,
+            fileName.trim(),
+            fileSizeBytes?.toString().orEmpty(),
+            displayedSize?.trim().orEmpty(),
+            uploadDate?.trim().orEmpty(),
+            screenshot?.toString().orEmpty(),
+            row?.toString().orEmpty(),
+            reason?.trim().orEmpty()
+        ).joinToString("|")
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+}
+
 data class InvalidRecoveryEntry(
+    val sourceList: String,
     val index: Int,
     val reason: String
 )
@@ -18,9 +80,14 @@ data class InvalidRecoveryEntry(
 data class RecoveryJsonParseResult(
     val schemaVersion: Int,
     val totalRawEntries: Int,
+    val totalFilesRaw: Int,
+    val totalUncertainRaw: Int,
     val validUniqueEntries: List<RecoveryJsonEntry>,
     val duplicateEntriesCount: Int,
-    val invalidEntries: List<InvalidRecoveryEntry>
+    val possibleDuplicatesCount: Int,
+    val needsReviewEntriesCount: Int,
+    val invalidEntries: List<InvalidRecoveryEntry>,
+    val metadata: RecoveryJsonMetadata?
 )
 
 sealed interface RecoveryJsonValidation {
@@ -43,6 +110,7 @@ data class LocalMediaSnapshot(
 
 enum class RecoveryMatchStatus {
     MATCHED_UPLOADED,
+    NEEDS_REVIEW,
     AMBIGUOUS,
     SIZE_MISMATCH,
     NOT_FOUND
@@ -52,24 +120,36 @@ data class RecoveryEntryEvaluation(
     val entry: RecoveryJsonEntry,
     val status: RecoveryMatchStatus,
     val matchedLocal: LocalMediaSnapshot? = null,
-    val ambiguousLocalCount: Int = 0,
-    val existingDbStatus: String? = null
+    val candidateLocalsCount: Int = 0,
+    val existingDbStatus: String? = null,
+    val reviewReason: String? = null
+)
+
+data class ReferenceScanSummary(
+    val exactMatchesCount: Int,
+    val needsReviewMatchesCount: Int
 )
 
 data class RecoveryMatchPlan(
     val schemaVersion: Int,
     val totalJsonEntries: Int,
+    val exactFilesCount: Int,
+    val uncertainCount: Int,
     val uniqueValidJsonEntries: Int,
     val duplicateJsonEntriesCount: Int,
+    val possibleDuplicatesCount: Int,
+    val needsReviewCount: Int,
     val invalidJsonEntriesCount: Int,
     val invalidSamples: List<InvalidRecoveryEntry>,
     val matchedCandidates: List<LocalMediaSnapshot>,
+    val needsReviewEntries: List<RecoveryEntryEvaluation>,
     val ambiguousItems: List<LocalMediaSnapshot>,
     val sizeMismatchEntries: List<RecoveryJsonEntry>,
     val notFoundEntries: List<RecoveryJsonEntry>,
     val localNotInJson: List<LocalMediaSnapshot>,
     val alreadyUploadedProtectedCount: Int,
     val currentlyUploadingProtectedCount: Int,
+    val metadata: RecoveryJsonMetadata?,
     val evaluations: List<RecoveryEntryEvaluation>
 ) {
     val matchedCount: Int get() = matchedCandidates.size
@@ -79,24 +159,73 @@ data class RecoveryMatchPlan(
     val localNotInJsonCount: Int get() = localNotInJson.size
 }
 
-/**
- * Parser JSON minimal yang ketat (RFC 8259 subset) tanpa library pihak ketiga.
- * Mendukung struktur:
- * {
- *   "version": 1,
- *   "files": [
- *     { "file_name": "IMG_001.jpg", "file_size": 2456789, "upload_date": "2026-12-30" }
- *   ]
- * }
- */
+object DisplayedSizeParser {
+    private val SIZE_REGEX = Regex(
+        """^\s*([0-9]+(?:[.,][0-9]+)?)\s*(B|KB|KIB|MB|MIB|GB|GIB)\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Mengubah teks ukuran tampilan (mis. "780.89 KB", "1,5 MB", "2.1 GB")
+     * menjadi estimasi byte (basis 1024 untuk KB/MB/GB).
+     */
+    fun parseToEstimatedBytes(raw: String?): DisplayedSizeParseResult? {
+        if (raw.isNullOrBlank()) return null
+        val match = SIZE_REGEX.matchEntire(raw) ?: return null
+        val numberText = match.groupValues[1].replace(',', '.')
+        val value = numberText.toDoubleOrNull() ?: return null
+        if (value <= 0.0 || !value.isFinite()) return null
+
+        val unitRaw = match.groupValues[2].uppercase()
+        val multiplier = when (unitRaw) {
+            "B" -> 1.0
+            "KB", "KIB" -> 1024.0
+            "MB", "MIB" -> 1024.0 * 1024.0
+            "GB", "GIB" -> 1024.0 * 1024.0 * 1024.0
+            else -> return null
+        }
+        val bytes = (value * multiplier).roundToLong()
+        if (bytes <= 0L) return null
+        val normalizedUnit = when (unitRaw) {
+            "KIB" -> "KB"
+            "MIB" -> "MB"
+            "GIB" -> "GB"
+            else -> unitRaw
+        }
+        return DisplayedSizeParseResult(estimatedBytes = bytes, unit = normalizedUnit)
+    }
+
+    /**
+     * Mengecek apakah ukuran file lokal berada di sekitar estimasi tampilan
+     * (dipakai HANYA untuk kandidat NEEDS_REVIEW, TIDAK PERNAH untuk auto-UPLOADED).
+     */
+    fun isApproximatelyMatching(actualBytes: Long, estimatedBytes: Long, unit: String?): Boolean {
+        if (actualBytes <= 0L || estimatedBytes <= 0L) return false
+        val diff = abs(actualBytes - estimatedBytes)
+        val absTolerance = when (unit?.uppercase()) {
+            "GB" -> 10L * 1024L * 1024L
+            "MB" -> 64L * 1024L
+            "KB" -> 2L * 1024L
+            else -> 0L
+        }
+        val relTolerance = (estimatedBytes * 0.02).roundToLong()
+        return diff <= maxOf(absTolerance, relTolerance)
+    }
+}
+
 object RecoveryJsonParser {
 
     const val SUPPORTED_VERSION = 1
 
+    fun isTruncatedFileName(name: String): Boolean {
+        val trimmed = name.trim()
+        return trimmed.contains("…") || trimmed.contains("...")
+    }
+
     fun parse(rawJson: String): RecoveryJsonValidation {
         val text = rawJson.removePrefix("\uFEFF").trim()
         if (text.isEmpty()) {
-            return RecoveryJsonValidation.Invalid("File JSON kosong.")
+            return RecoveryJsonValidation.Invalid("File atau teks JSON kosong.")
         }
 
         val rootValue = try {
@@ -106,7 +235,9 @@ object RecoveryJsonParser {
         }
 
         val rootObj = rootValue as? Map<*, *>
-            ?: return RecoveryJsonValidation.Invalid("Root JSON harus berupa objek { \"version\": 1, \"files\": [...] }.")
+            ?: return RecoveryJsonValidation.Invalid(
+                "Root JSON harus berupa objek dengan field 'version', 'files', dan/atau 'uncertain'."
+            )
 
         val versionRaw = rootObj["version"]
             ?: return RecoveryJsonValidation.Invalid("Field wajib 'version' tidak ditemukan pada JSON.")
@@ -118,75 +249,240 @@ object RecoveryJsonParser {
             )
         }
 
-        val filesRaw = rootObj["files"]
-            ?: return RecoveryJsonValidation.Invalid("Field wajib 'files' tidak ditemukan pada JSON.")
-        val filesList = filesRaw as? List<*>
-            ?: return RecoveryJsonValidation.Invalid("Field 'files' harus berupa array JSON.")
-        if (filesList.isEmpty()) {
-            return RecoveryJsonValidation.Invalid("Daftar 'files' pada JSON kosong.")
-        }
-
-        val seenKeys = mutableSetOf<Pair<String, Long>>()
-        val validUnique = mutableListOf<RecoveryJsonEntry>()
-        val invalidEntries = mutableListOf<InvalidRecoveryEntry>()
-        var duplicateCount = 0
-
-        filesList.forEachIndexed { index, rawItem ->
-            val obj = rawItem as? Map<*, *>
-            if (obj == null) {
-                invalidEntries += InvalidRecoveryEntry(index, "Entri bukan objek JSON.")
-                return@forEachIndexed
-            }
-
-            val rawName = obj["file_name"] as? String
-            val fileName = rawName?.trim().orEmpty()
-            if (fileName.isEmpty()) {
-                invalidEntries += InvalidRecoveryEntry(index, "file_name kosong atau bukan teks.")
-                return@forEachIndexed
-            }
-            if (fileName.contains("/") || fileName.contains("\\") || fileName == "." || fileName == "..") {
-                invalidEntries += InvalidRecoveryEntry(index, "file_name mengandung karakter path yang tidak valid.")
-                return@forEachIndexed
-            }
-
-            val rawSize = obj["file_size"]
-            val fileSize = when (rawSize) {
-                is Long -> rawSize
-                else -> -1L
-            }
-            if (fileSize <= 0L) {
-                invalidEntries += InvalidRecoveryEntry(index, "file_size harus berupa bilangan bulat positif ($fileName).")
-                return@forEachIndexed
-            }
-
-            val uploadDateRaw = obj["upload_date"]
-            if (uploadDateRaw != null && uploadDateRaw !is String) {
-                invalidEntries += InvalidRecoveryEntry(index, "upload_date harus berupa teks atau null ($fileName).")
-                return@forEachIndexed
-            }
-            val uploadDate = (uploadDateRaw as? String)?.trim()?.takeIf { it.isNotEmpty() }
-
-            val identityKey = fileName to fileSize
-            if (!seenKeys.add(identityKey)) {
-                duplicateCount++
-                return@forEachIndexed
-            }
-
-            validUnique += RecoveryJsonEntry(
-                fileName = fileName,
-                fileSizeBytes = fileSize,
-                uploadDate = uploadDate
+        val hasFilesKey = rootObj.containsKey("files")
+        val hasUncertainKey = rootObj.containsKey("uncertain")
+        if (!hasFilesKey && !hasUncertainKey) {
+            return RecoveryJsonValidation.Invalid(
+                "JSON harus memiliki minimal salah satu array 'files' atau 'uncertain'."
             )
         }
+
+        val filesList = if (hasFilesKey) {
+            rootObj["files"] as? List<*>
+                ?: return RecoveryJsonValidation.Invalid("Field 'files' harus berupa array JSON.")
+        } else {
+            emptyList<Any?>()
+        }
+
+        val uncertainList = if (hasUncertainKey) {
+            rootObj["uncertain"] as? List<*>
+                ?: return RecoveryJsonValidation.Invalid("Field 'uncertain' harus berupa array JSON.")
+        } else {
+            emptyList<Any?>()
+        }
+
+        if (filesList.isEmpty() && uncertainList.isEmpty()) {
+            return RecoveryJsonValidation.Invalid(
+                "Daftar 'files' dan 'uncertain' pada JSON sama-sama kosong. Tidak ada data yang dapat diimpor."
+            )
+        }
+
+        val metadata = parseMetadata(rootObj["metadata"])
+            ?: return RecoveryJsonValidation.Invalid("Field 'metadata' harus berupa objek JSON jika disertakan.")
+
+        val seenKeys = mutableSetOf<String>()
+        val collected = mutableListOf<RecoveryJsonEntry>()
+        val invalidEntries = mutableListOf<InvalidRecoveryEntry>()
+        var exactDuplicateCount = 0
+
+        fun processList(list: List<*>, source: RecoverySourceList) {
+            list.forEachIndexed { index, rawItem ->
+                val obj = rawItem as? Map<*, *>
+                if (obj == null) {
+                    invalidEntries += InvalidRecoveryEntry(source.wireName, index, "Entri bukan objek JSON.")
+                    return@forEachIndexed
+                }
+
+                val fileName = (obj["file_name"] as? String)?.trim().orEmpty()
+                if (fileName.isEmpty()) {
+                    invalidEntries += InvalidRecoveryEntry(source.wireName, index, "file_name kosong atau bukan teks.")
+                    return@forEachIndexed
+                }
+                if (fileName.contains("/") || fileName.contains("\\") || fileName == "." || fileName == "..") {
+                    invalidEntries += InvalidRecoveryEntry(source.wireName, index, "file_name mengandung karakter path yang tidak valid.")
+                    return@forEachIndexed
+                }
+
+                val rawFileSize = obj["file_size"]
+                val exactSizeBytes: Long? = when (rawFileSize) {
+                    null -> null
+                    is Long -> {
+                        if (rawFileSize <= 0L) {
+                            invalidEntries += InvalidRecoveryEntry(
+                                source.wireName,
+                                index,
+                                "file_size harus bilangan bulat positif ($fileName)."
+                            )
+                            return@forEachIndexed
+                        }
+                        rawFileSize
+                    }
+                    else -> {
+                        invalidEntries += InvalidRecoveryEntry(
+                            source.wireName,
+                            index,
+                            "file_size harus berupa bilangan bulat atau null ($fileName)."
+                        )
+                        return@forEachIndexed
+                    }
+                }
+
+                val displayedSizeRaw = obj["displayed_size"]
+                if (displayedSizeRaw != null && displayedSizeRaw !is String) {
+                    invalidEntries += InvalidRecoveryEntry(
+                        source.wireName,
+                        index,
+                        "displayed_size harus berupa teks atau null ($fileName)."
+                    )
+                    return@forEachIndexed
+                }
+                val displayedSize = (displayedSizeRaw as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                val parsedDisplaySize = if (exactSizeBytes == null) {
+                    DisplayedSizeParser.parseToEstimatedBytes(displayedSize)
+                } else {
+                    null
+                }
+
+                val uploadDateRaw = obj["upload_date"]
+                if (uploadDateRaw != null && uploadDateRaw !is String) {
+                    invalidEntries += InvalidRecoveryEntry(
+                        source.wireName,
+                        index,
+                        "upload_date harus berupa teks atau null ($fileName)."
+                    )
+                    return@forEachIndexed
+                }
+                val uploadDate = (uploadDateRaw as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+                val screenshotRaw = obj["screenshot"]
+                val screenshot: Int? = when (screenshotRaw) {
+                    null -> null
+                    is Long -> screenshotRaw.toInt().takeIf { it >= 0 }
+                    else -> {
+                        invalidEntries += InvalidRecoveryEntry(
+                            source.wireName,
+                            index,
+                            "screenshot harus berupa bilangan bulat atau null ($fileName)."
+                        )
+                        return@forEachIndexed
+                    }
+                }
+
+                val rowRaw = obj["row"]
+                val row: Int? = when (rowRaw) {
+                    null -> null
+                    is Long -> rowRaw.toInt().takeIf { it >= 0 }
+                    else -> {
+                        invalidEntries += InvalidRecoveryEntry(
+                            source.wireName,
+                            index,
+                            "row harus berupa bilangan bulat atau null ($fileName)."
+                        )
+                        return@forEachIndexed
+                    }
+                }
+
+                val reasonRaw = obj["reason"]
+                if (reasonRaw != null && reasonRaw !is String) {
+                    invalidEntries += InvalidRecoveryEntry(
+                        source.wireName,
+                        index,
+                        "reason harus berupa teks atau null ($fileName)."
+                    )
+                    return@forEachIndexed
+                }
+                val reason = (reasonRaw as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+                val truncated = isTruncatedFileName(fileName)
+                val isSizeEstimated = exactSizeBytes == null && parsedDisplaySize != null
+                val incompleteData = exactSizeBytes == null && parsedDisplaySize == null
+
+                val initialReviewStatus = when {
+                    source == RecoverySourceList.UNCERTAIN -> RecoveryReferenceStatus.NEEDS_REVIEW
+                    truncated -> RecoveryReferenceStatus.NEEDS_REVIEW
+                    exactSizeBytes == null -> RecoveryReferenceStatus.NEEDS_REVIEW
+                    incompleteData -> RecoveryReferenceStatus.NEEDS_REVIEW
+                    else -> RecoveryReferenceStatus.VERIFIED_REFERENCE
+                }
+
+                val entry = RecoveryJsonEntry(
+                    fileName = fileName,
+                    fileSizeBytes = exactSizeBytes,
+                    estimatedSizeBytes = parsedDisplaySize?.estimatedBytes,
+                    isSizeEstimated = isSizeEstimated,
+                    displayedSize = displayedSize,
+                    uploadDate = uploadDate,
+                    screenshot = screenshot,
+                    row = row,
+                    reason = reason ?: when {
+                        truncated -> "Nama file terpotong"
+                        isSizeEstimated -> "Ukuran estimasi dari displayed_size"
+                        incompleteData -> "Ukuran file tidak tersedia"
+                        else -> null
+                    },
+                    sourceList = source,
+                    isTruncatedName = truncated,
+                    reviewStatus = initialReviewStatus
+                )
+
+                val key = entry.computeReferenceKey()
+                if (!seenKeys.add(key)) {
+                    exactDuplicateCount++
+                    return@forEachIndexed
+                }
+                collected += entry
+            }
+        }
+
+        processList(filesList, RecoverySourceList.FILES)
+        processList(uncertainList, RecoverySourceList.UNCERTAIN)
+
+        // Tandai nama file yang berulang (mis. Photo.jpg muncul berkali-kali) sebagai possible duplicate
+        // TANPA menggabungkan atau menghapus entri tersebut.
+        val nameCounts = collected.groupingBy { it.fileName.trim() }.eachCount()
+        val finalEntries = collected.map { entry ->
+            val repeatedName = (nameCounts[entry.fileName.trim()] ?: 0) > 1
+            if (repeatedName) {
+                entry.copy(
+                    isPossibleDuplicate = true,
+                    reviewStatus = RecoveryReferenceStatus.NEEDS_REVIEW,
+                    reason = entry.reason?.let { "$it · Nama file berulang" } ?: "Nama file berulang"
+                )
+            } else {
+                entry
+            }
+        }
+
+        val computedPossibleDuplicates = finalEntries.count { it.isPossibleDuplicate } + exactDuplicateCount
+        val totalPossibleDuplicates = maxOf(
+            computedPossibleDuplicates,
+            metadata.totalPossibleDuplicates ?: 0
+        )
+        val needsReviewCount = finalEntries.count { it.reviewStatus == RecoveryReferenceStatus.NEEDS_REVIEW }
 
         return RecoveryJsonValidation.Valid(
             RecoveryJsonParseResult(
                 schemaVersion = versionNumber,
-                totalRawEntries = filesList.size,
-                validUniqueEntries = validUnique,
-                duplicateEntriesCount = duplicateCount,
-                invalidEntries = invalidEntries
+                totalRawEntries = filesList.size + uncertainList.size,
+                totalFilesRaw = filesList.size,
+                totalUncertainRaw = uncertainList.size,
+                validUniqueEntries = finalEntries,
+                duplicateEntriesCount = exactDuplicateCount,
+                possibleDuplicatesCount = totalPossibleDuplicates,
+                needsReviewEntriesCount = needsReviewCount,
+                invalidEntries = invalidEntries,
+                metadata = if (rootObj.containsKey("metadata")) metadata else null
             )
+        )
+    }
+
+    private fun parseMetadata(raw: Any?): RecoveryJsonMetadata? {
+        if (raw == null) return RecoveryJsonMetadata(null, null, null)
+        val obj = raw as? Map<*, *> ?: return null
+        return RecoveryJsonMetadata(
+            totalExtracted = (obj["total_extracted"] as? Long)?.toInt()?.coerceAtLeast(0),
+            totalUncertain = (obj["total_uncertain"] as? Long)?.toInt()?.coerceAtLeast(0),
+            totalPossibleDuplicates = (obj["total_possible_duplicates"] as? Long)?.toInt()?.coerceAtLeast(0)
         )
     }
 }
@@ -194,19 +490,20 @@ object RecoveryJsonParser {
 object RecoveryMatchPlanner {
 
     /**
-     * Mencocokkan daftar JSON terverifikasi dengan snapshot MediaStore lokal:
-     * - Nama & ukuran cocok tepat 1 file -> kandidat UPLOADED (kecuali sudah UPLOADED / UPLOADING).
-     * - Nama & ukuran cocok > 1 file -> AMBIGUOUS (tidak pernah otomatis ditandai UPLOADED).
+     * Pencocokan aman terhadap MediaStore lokal:
+     * - HANYA entri VERIFIED_REFERENCE (bukan uncertain, bukan terpotong, bukan nama duplikat,
+     *   dan memiliki file_size exact) yang cocok tepat 1 file lokal -> MATCHED_UPLOADED.
+     * - Entri uncertain / ukuran estimasi / nama terpotong / duplikat potensial -> NEEDS_REVIEW
+     *   (tidak pernah otomatis ditandai UPLOADED).
+     * - Nama & ukuran exact cocok > 1 file lokal -> AMBIGUOUS (tidak pernah otomatis UPLOADED).
      * - Nama sama tetapi ukuran berbeda -> SIZE_MISMATCH (tidak dianggap terunggah).
-     * - Tidak ditemukan di MediaStore -> NOT_FOUND.
-     * - Tanggal upload hanya informasi pendukung, bukan identitas utama.
      */
     fun buildPlan(
         parsed: RecoveryJsonParseResult,
         localMedia: List<LocalMediaSnapshot>,
         existingStatusByDedupKey: Map<String, String> = emptyMap()
     ): RecoveryMatchPlan {
-        val byNameAndSize: Map<Pair<String, Long>, List<LocalMediaSnapshot>> =
+        val byNameAndExactSize: Map<Pair<String, Long>, List<LocalMediaSnapshot>> =
             localMedia.groupBy { it.displayName.trim() to it.sizeBytes }
         val byNameOnly: Map<String, List<LocalMediaSnapshot>> =
             localMedia.groupBy { it.displayName.trim() }
@@ -214,6 +511,7 @@ object RecoveryMatchPlanner {
         val evaluations = mutableListOf<RecoveryEntryEvaluation>()
         val matchedCandidates = mutableListOf<LocalMediaSnapshot>()
         val matchedDedupKeys = mutableSetOf<String>()
+        val needsReviewEvaluations = mutableListOf<RecoveryEntryEvaluation>()
         val ambiguousItems = mutableListOf<LocalMediaSnapshot>()
         val ambiguousDedupKeys = mutableSetOf<String>()
         val sizeMismatchEntries = mutableListOf<RecoveryJsonEntry>()
@@ -222,9 +520,44 @@ object RecoveryMatchPlanner {
         var currentlyUploadingProtected = 0
 
         for (entry in parsed.validUniqueEntries) {
-            val key = entry.fileName.trim() to entry.fileSizeBytes
-            val exactMatches = byNameAndSize[key].orEmpty()
+            val trimmedName = entry.fileName.trim()
+            val sameNameLocals = byNameOnly[trimmedName].orEmpty()
 
+            // Jalur 1: Entri uncertain / terpotong / estimasi ukuran / kemungkinan duplikat -> SELALU NEEDS_REVIEW.
+            if (entry.reviewStatus == RecoveryReferenceStatus.NEEDS_REVIEW || entry.fileSizeBytes == null) {
+                val parsedUnit = DisplayedSizeParser.parseToEstimatedBytes(entry.displayedSize)?.unit
+                val approxCount = if (entry.estimatedSizeBytes != null && sameNameLocals.isNotEmpty()) {
+                    sameNameLocals.count {
+                        DisplayedSizeParser.isApproximatelyMatching(
+                            actualBytes = it.sizeBytes,
+                            estimatedBytes = entry.estimatedSizeBytes,
+                            unit = parsedUnit
+                        )
+                    }
+                } else {
+                    0
+                }
+                val reviewReason = buildString {
+                    append(entry.reason ?: "Perlu verifikasi manual")
+                    if (sameNameLocals.isNotEmpty() && approxCount > 0) {
+                        append(" · $approxCount kandidat lokal dengan ukuran mendekati")
+                    } else if (sameNameLocals.isNotEmpty()) {
+                        append(" · ${sameNameLocals.size} file lokal bernama sama")
+                    }
+                }
+                val eval = RecoveryEntryEvaluation(
+                    entry = entry,
+                    status = RecoveryMatchStatus.NEEDS_REVIEW,
+                    candidateLocalsCount = if (approxCount > 0) approxCount else sameNameLocals.size,
+                    reviewReason = reviewReason
+                )
+                needsReviewEvaluations += eval
+                evaluations += eval
+                continue
+            }
+
+            // Jalur 2: Entri referensi terverifikasi dengan file_size eksak.
+            val exactMatches = byNameAndExactSize[trimmedName to entry.fileSizeBytes].orEmpty()
             when {
                 exactMatches.size == 1 -> {
                     val local = exactMatches.single()
@@ -233,12 +566,14 @@ object RecoveryMatchPlanner {
                         "UPLOADED" -> alreadyUploadedProtected++
                         "UPLOADING" -> currentlyUploadingProtected++
                     }
-                    matchedCandidates += local
-                    matchedDedupKeys += local.dedupKey
+                    if (matchedDedupKeys.add(local.dedupKey)) {
+                        matchedCandidates += local
+                    }
                     evaluations += RecoveryEntryEvaluation(
                         entry = entry,
                         status = RecoveryMatchStatus.MATCHED_UPLOADED,
                         matchedLocal = local,
+                        candidateLocalsCount = 1,
                         existingDbStatus = existingStatus
                     )
                 }
@@ -251,24 +586,25 @@ object RecoveryMatchPlanner {
                     evaluations += RecoveryEntryEvaluation(
                         entry = entry,
                         status = RecoveryMatchStatus.AMBIGUOUS,
-                        ambiguousLocalCount = exactMatches.size
+                        candidateLocalsCount = exactMatches.size,
+                        reviewReason = "Ditemukan ${exactMatches.size} file lokal dengan nama dan ukuran identik"
+                    )
+                }
+                sameNameLocals.isNotEmpty() -> {
+                    sizeMismatchEntries += entry
+                    evaluations += RecoveryEntryEvaluation(
+                        entry = entry,
+                        status = RecoveryMatchStatus.SIZE_MISMATCH,
+                        candidateLocalsCount = sameNameLocals.size,
+                        reviewReason = "Nama cocok tetapi ukuran byte berbeda"
                     )
                 }
                 else -> {
-                    val sameNameDifferentSize = byNameOnly[entry.fileName.trim()].orEmpty()
-                    if (sameNameDifferentSize.isNotEmpty()) {
-                        sizeMismatchEntries += entry
-                        evaluations += RecoveryEntryEvaluation(
-                            entry = entry,
-                            status = RecoveryMatchStatus.SIZE_MISMATCH
-                        )
-                    } else {
-                        notFoundEntries += entry
-                        evaluations += RecoveryEntryEvaluation(
-                            entry = entry,
-                            status = RecoveryMatchStatus.NOT_FOUND
-                        )
-                    }
+                    notFoundEntries += entry
+                    evaluations += RecoveryEntryEvaluation(
+                        entry = entry,
+                        status = RecoveryMatchStatus.NOT_FOUND
+                    )
                 }
             }
         }
@@ -280,18 +616,61 @@ object RecoveryMatchPlanner {
         return RecoveryMatchPlan(
             schemaVersion = parsed.schemaVersion,
             totalJsonEntries = parsed.totalRawEntries,
+            exactFilesCount = parsed.totalFilesRaw,
+            uncertainCount = parsed.totalUncertainRaw,
             uniqueValidJsonEntries = parsed.validUniqueEntries.size,
             duplicateJsonEntriesCount = parsed.duplicateEntriesCount,
+            possibleDuplicatesCount = parsed.possibleDuplicatesCount,
+            needsReviewCount = needsReviewEvaluations.size,
             invalidJsonEntriesCount = parsed.invalidEntries.size,
             invalidSamples = parsed.invalidEntries.take(5),
             matchedCandidates = matchedCandidates,
+            needsReviewEntries = needsReviewEvaluations,
             ambiguousItems = ambiguousItems,
             sizeMismatchEntries = sizeMismatchEntries,
             notFoundEntries = notFoundEntries,
             localNotInJson = localNotInJson,
             alreadyUploadedProtectedCount = alreadyUploadedProtected,
             currentlyUploadingProtectedCount = currentlyUploadingProtected,
+            metadata = parsed.metadata,
             evaluations = evaluations
+        )
+    }
+
+    /**
+     * Dipakai oleh MediaScanRepository pada scan berikutnya untuk mengecek kecocokan
+     * terhadap referensi impor yang tersimpan di Room tanpa pernah auto-mark UPLOADED.
+     */
+    fun evaluateAgainstStoredReferences(
+        localMedia: List<LocalMediaSnapshot>,
+        references: List<RecoveryJsonEntry>
+    ): ReferenceScanSummary {
+        if (localMedia.isEmpty() || references.isEmpty()) {
+            return ReferenceScanSummary(exactMatchesCount = 0, needsReviewMatchesCount = 0)
+        }
+        val refsByName = references.groupBy { it.fileName.trim() }
+        var exact = 0
+        var review = 0
+
+        for (item in localMedia) {
+            val matchingRefs = refsByName[item.displayName.trim()].orEmpty()
+            if (matchingRefs.isEmpty()) continue
+
+            val exactVerified = matchingRefs.count {
+                it.reviewStatus == RecoveryReferenceStatus.VERIFIED_REFERENCE &&
+                    !it.isSizeEstimated &&
+                    !it.isTruncatedName &&
+                    !it.isPossibleDuplicate &&
+                    it.fileSizeBytes == item.sizeBytes
+            }
+            when {
+                exactVerified == 1 && matchingRefs.size == 1 -> exact++
+                else -> review++
+            }
+        }
+        return ReferenceScanSummary(
+            exactMatchesCount = exact,
+            needsReviewMatchesCount = review
         )
     }
 }

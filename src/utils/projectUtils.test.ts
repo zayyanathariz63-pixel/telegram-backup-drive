@@ -190,8 +190,10 @@ test('Smart Backup Engine invariants are enforced across Kotlin sources', () => 
   };
 
   const appDb = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/AppDatabase.kt');
-  assert.ok(appDb.includes('version = 2'));
+  assert.ok(appDb.includes('version = 3'));
   assert.ok(appDb.includes('MIGRATION_1_2'));
+  assert.ok(appDb.includes('MIGRATION_2_3'));
+  assert.ok(appDb.includes('imported_recovery_references'));
   assert.ok(!appDb.includes('fallbackToDestructiveMigration'));
 
   const dao = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/UploadQueueDao.kt');
@@ -288,18 +290,34 @@ test('Recovery Center invariants are enforced without breaking existing migratio
 
   const models = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/recovery/RecoveryJsonModels.kt');
   assert.ok(models.includes('RecoveryJsonParser'));
+  assert.ok(models.includes('DisplayedSizeParser'));
   assert.ok(models.includes('RecoveryMatchPlanner'));
+  assert.ok(models.includes('evaluateAgainstStoredReferences('));
+  assert.ok(models.includes('UNCERTAIN("uncertain")'));
   assert.ok(models.includes('MATCHED_UPLOADED'));
+  assert.ok(models.includes('NEEDS_REVIEW'));
   assert.ok(models.includes('AMBIGUOUS'));
   assert.ok(models.includes('SIZE_MISMATCH'));
   assert.ok(models.includes('NOT_FOUND'));
   assert.ok(!models.includes('android.net.'), 'Recovery JSON/matching logic must stay pure & offline');
+
+  const refEntity = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/RecoveryReferenceEntity.kt');
+  assert.ok(refEntity.includes('imported_recovery_references'));
+  assert.ok(refEntity.includes('isSizeEstimated'));
+  assert.ok(refEntity.includes('displayedSize'));
+  assert.ok(refEntity.includes('screenshot'));
+  assert.ok(refEntity.includes('isPossibleDuplicate'));
+
+  const scanRepo = byPath('app/src/main/java/id/tmpa/telegramautobackup/work/MediaScanRepository.kt');
+  assert.ok(scanRepo.includes('recoveryReferenceDao().getAll()'));
+  assert.ok(scanRepo.includes('evaluateAgainstStoredReferences('));
 
   const manager = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/recovery/RecoveryCenterManager.kt');
   assert.ok(manager.includes('preparePreview('));
   assert.ok(manager.includes('preparePreviewFromText('));
   assert.ok(manager.includes('confirmRecovery('));
   assert.ok(manager.includes('database.withTransaction'));
+  assert.ok(manager.includes('recoveryReferenceDao()'));
   assert.ok(manager.includes('markRecoveredUploadedIfSafe('));
   assert.ok(!manager.includes('.delete('), 'Recovery must never delete local files');
   assert.ok(!manager.includes('contentResolver.delete'), 'Recovery must never delete MediaStore rows');
@@ -316,12 +334,14 @@ test('Recovery Center invariants are enforced without breaking existing migratio
   assert.ok(mainActivity.includes('Konfirmasi Pemulihan'));
   assert.ok(mainActivity.includes('Batalkan'));
   assert.ok(mainActivity.includes('Preview Pemulihan'));
+  assert.ok(mainActivity.includes('NEEDS_REVIEW'));
   assert.ok(mainActivity.includes('Recovery Center'));
 
   const unitTest = byPath('app/src/test/java/id/tmpa/telegramautobackup/RecoveryJsonMatchingTest.kt');
-  assert.ok(unitTest.includes('buildPlan_neverMarksSameNameDifferentSizeAsUploaded'));
-  assert.ok(unitTest.includes('buildPlan_marksDuplicateLocalNameAndSizeAsAmbiguousAndNeverAutoUploads'));
-  assert.ok(unitTest.includes('buildPlan_protectsAlreadyUploadedAndCurrentlyUploadingRows'));
+  assert.ok(unitTest.includes('parseClaudeUncertainSampleWithEmptyFiles_succeedsAndPreservesMetadata'));
+  assert.ok(unitTest.includes('displayedSizeParser_handlesKbMbGbAndCommaDecimals'));
+  assert.ok(unitTest.includes('parseRepeatedFileNamesAndTruncatedNames_keepsBothDistinctAndFlagsNeedsReview'));
+  assert.ok(unitTest.includes('evaluateAgainstStoredReferences_distinguishesExactAndNeedsReview'));
 });
 
 

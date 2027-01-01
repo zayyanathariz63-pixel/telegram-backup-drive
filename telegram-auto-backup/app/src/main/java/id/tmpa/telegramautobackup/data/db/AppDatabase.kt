@@ -8,12 +8,16 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [UploadQueueEntity::class],
-    version = 2,
+    entities = [
+        UploadQueueEntity::class,
+        RecoveryReferenceEntity::class
+    ],
+    version = 3,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun uploadQueueDao(): UploadQueueDao
+    abstract fun recoveryReferenceDao(): RecoveryReferenceDao
 
     companion object {
         @Volatile
@@ -37,6 +41,52 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Migrasi non-destruktif v2 -> v3:
+         * menambahkan tabel imported_recovery_references untuk menyimpan referensi JSON
+         * ("files" dan "uncertain") tanpa mengubah/menghapus upload_queue atau status UPLOADED.
+         */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `imported_recovery_references` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `referenceKey` TEXT NOT NULL,
+                        `fileName` TEXT NOT NULL,
+                        `fileSizeBytes` INTEGER,
+                        `estimatedSizeBytes` INTEGER,
+                        `isSizeEstimated` INTEGER NOT NULL,
+                        `displayedSize` TEXT,
+                        `uploadDate` TEXT,
+                        `screenshot` INTEGER,
+                        `row` INTEGER,
+                        `reason` TEXT,
+                        `sourceList` TEXT NOT NULL,
+                        `reviewStatus` TEXT NOT NULL,
+                        `isTruncatedName` INTEGER NOT NULL,
+                        `isPossibleDuplicate` INTEGER NOT NULL,
+                        `matchedDedupKey` TEXT,
+                        `importedAtMillis` INTEGER NOT NULL,
+                        `updatedAtMillis` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_imported_recovery_references_referenceKey` " +
+                        "ON `imported_recovery_references` (`referenceKey`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_imported_recovery_references_fileName` " +
+                        "ON `imported_recovery_references` (`fileName`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_imported_recovery_references_reviewStatus` " +
+                        "ON `imported_recovery_references` (`reviewStatus`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -44,7 +94,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "telegram_backup.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }

@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import id.tmpa.telegramautobackup.data.db.QueueCounts
+import id.tmpa.telegramautobackup.data.db.RecoveryReferenceCounts
 import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
 import id.tmpa.telegramautobackup.data.migration.RestoreBackupResult
 import id.tmpa.telegramautobackup.data.recovery.RecoveryApplyResult
@@ -43,6 +44,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val queueCounts: StateFlow<QueueCounts> = dao.observeCounts(SmartBackupPolicy.MAX_RETRIES)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), QueueCounts())
+
+    val recoveryReferenceCounts: StateFlow<RecoveryReferenceCounts> =
+        app.database.recoveryReferenceDao().observeCounts()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), RecoveryReferenceCounts())
 
     val recentUploads: StateFlow<List<UploadQueueEntity>> = dao.observeRecent(40)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -208,11 +213,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     BackupScheduler.enqueueImmediateUpload(app, current.networkMode)
                 }
                 _actionMessage.value =
-                    "Pemulihan JSON selesai: ${result.markedUploadedNew + result.promotedToUploaded} ditandai UPLOADED, " +
-                        "${result.enqueuedPending} masuk antrean PENDING, " +
-                        "${result.protectedAlreadyUploaded} UPLOADED tetap terlindungi, " +
-                        "${result.protectedCurrentlyUploading} UPLOADING tidak diubah, " +
-                        "${result.keptAmbiguousCount} file ambigu dilewati dari penandaan otomatis."
+                    "Impor selesai: ${result.savedReferencesCount} referensi baru disimpan " +
+                        "(uncertain: ${result.uncertainCount}, duplikat potensial: ${result.possibleDuplicatesCount}, " +
+                        "NEEDS_REVIEW: ${result.needsReviewCount}). " +
+                        "Status antrean: ${result.markedUploadedNew + result.promotedToUploaded} ditandai UPLOADED, " +
+                        "${result.enqueuedPending} PENDING baru, " +
+                        "${result.protectedAlreadyUploaded} UPLOADED terlindungi, " +
+                        "${result.protectedCurrentlyUploading} UPLOADING tidak diubah."
             } catch (t: Throwable) {
                 _actionMessage.value = "Pemulihan gagal dan di-rollback (database aman): ${t.message ?: "kesalahan tidak diketahui"}"
             } finally {
@@ -345,13 +352,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!currentSettings.isPaused) {
                     BackupScheduler.enqueueImmediateUpload(app, currentSettings.networkMode)
                 }
+                val refSuffix = if (outcome.referenceExactMatches > 0 || outcome.referenceNeedsReviewMatches > 0) {
+                    " Referensi JSON: ${outcome.referenceExactMatches} cocok eksak, ${outcome.referenceNeedsReviewMatches} perlu tinjau."
+                } else {
+                    ""
+                }
                 _actionMessage.value = when {
                     currentSettings.isPaused ->
-                        "Scan offline selesai: ${outcome.totalFound} media (${outcome.newlyInserted} baru). Upload sedang dijeda."
+                        "Scan offline selesai: ${outcome.totalFound} media (${outcome.newlyInserted} baru).$refSuffix Upload sedang dijeda."
                     !networkAllowed ->
-                        "Scan offline selesai: ${outcome.totalFound} media (${outcome.newlyInserted} baru). Tersimpan ke antrean & menunggu jaringan."
+                        "Scan offline selesai: ${outcome.totalFound} media (${outcome.newlyInserted} baru).$refSuffix Tersimpan ke antrean & menunggu jaringan."
                     else ->
-                        "Scan selesai: ${outcome.totalFound} media (${outcome.newlyInserted} baru). Upload dijadwalkan."
+                        "Scan selesai: ${outcome.totalFound} media (${outcome.newlyInserted} baru).$refSuffix Upload dijadwalkan."
                 }
             } catch (t: Throwable) {
                 _actionMessage.value = t.message ?: "Gagal memindai Gallery."

@@ -7,6 +7,7 @@ import id.tmpa.telegramautobackup.MediaPermissionHelper
 import id.tmpa.telegramautobackup.MediaScanner
 import id.tmpa.telegramautobackup.data.db.AppDatabase
 import id.tmpa.telegramautobackup.data.db.MediaKind
+import id.tmpa.telegramautobackup.data.db.RecoveryReferenceEntity
 import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
 import id.tmpa.telegramautobackup.data.db.UploadStatus
 import java.io.ByteArrayOutputStream
@@ -19,11 +20,15 @@ data class RecoveryPreviewState(
 )
 
 data class RecoveryApplyResult(
+    val savedReferencesCount: Int,
     val markedUploadedNew: Int,
     val promotedToUploaded: Int,
     val enqueuedPending: Int,
     val protectedAlreadyUploaded: Int,
     val protectedCurrentlyUploading: Int,
+    val needsReviewCount: Int,
+    val uncertainCount: Int,
+    val possibleDuplicatesCount: Int,
     val keptAmbiguousCount: Int,
     val sizeMismatchCount: Int,
     val notFoundJsonCount: Int,
@@ -31,14 +36,18 @@ data class RecoveryApplyResult(
 )
 
 /**
- * Orkestrator Recovery Center untuk impor daftar media JSON Telegram Drive.
+ * Orkestrator Recovery Center untuk impor daftar media JSON Telegram Drive
+ * (baik file SAF maupun teks tempelan, mendukung "files" dan "uncertain").
  *
  * Jaminan keamanan:
- * - Bekerja 100% offline (hanya membaca JSON via SAF, MediaStore, dan Room lokal).
- * - Tahap preview bersifat read-only; tidak ada perubahan DB sebelum pengguna mengonfirmasi.
+ * - Bekerja 100% offline.
+ * - Preview bersifat read-only; tidak ada perubahan DB sebelum pengguna mengonfirmasi.
  * - Penerapan berjalan dalam transaksi Room penuh dengan rollback otomatis jika gagal.
+ * - Semua entri referensi disimpan ke tabel imported_recovery_references agar dapat
+ *   digunakan oleh proses pencocokan saat scan berikutnya.
  * - Tidak pernah mengubah/menghapus file lokal, dedupKey, session TDLib, atau status UPLOADED/UPLOADING.
- * - File ambigu atau ukuran berbeda tidak pernah otomatis ditandai sebagai UPLOADED.
+ * - Data uncertain, ukuran estimasi, nama terpotong, ukuran berbeda, dan file ambigu
+ *   TIDAK pernah otomatis ditandai UPLOADED.
  */
 class RecoveryCenterManager(
     private val context: Context,
@@ -114,8 +123,10 @@ class RecoveryCenterManager(
     suspend fun confirmRecovery(preview: RecoveryPreviewState): RecoveryApplyResult {
         val now = System.currentTimeMillis()
         val dao = database.uploadQueueDao()
+        val refDao = database.recoveryReferenceDao()
         val plan = preview.plan
 
+        var savedReferencesCount = 0
         var markedUploadedNew = 0
         var promotedToUploaded = 0
         var enqueuedPending = 0
@@ -123,7 +134,43 @@ class RecoveryCenterManager(
         var protectedCurrentlyUploading = 0
 
         database.withTransaction {
-            // 1. Proses kandidat yang cocok tepat 1 file lokal (nama & ukuran byte identik).
+            // 1. Simpan seluruh referensi JSON ("files" & "uncertain") ke tabel terpisah untuk scan berikutnya.
+            val referenceEntities = plan.evaluations.map { eval ->
+                val e = eval.entry
+                val storedReviewStatus = when (eval.status) {
+                    RecoveryMatchStatus.MATCHED_UPLOADED -> RecoveryReferenceStatus.MATCHED_UPLOADED.name
+                    RecoveryMatchStatus.AMBIGUOUS -> RecoveryReferenceStatus.AMBIGUOUS.name
+                    RecoveryMatchStatus.NEEDS_REVIEW,
+                    RecoveryMatchStatus.SIZE_MISMATCH -> RecoveryReferenceStatus.NEEDS_REVIEW.name
+                    RecoveryMatchStatus.NOT_FOUND -> e.reviewStatus.name
+                }
+                RecoveryReferenceEntity(
+                    referenceKey = e.computeReferenceKey(),
+                    fileName = e.fileName,
+                    fileSizeBytes = e.fileSizeBytes,
+                    estimatedSizeBytes = e.estimatedSizeBytes,
+                    isSizeEstimated = e.isSizeEstimated,
+                    displayedSize = e.displayedSize,
+                    uploadDate = e.uploadDate,
+                    screenshot = e.screenshot,
+                    row = e.row,
+                    reason = eval.reviewReason ?: e.reason,
+                    sourceList = e.sourceList.wireName,
+                    reviewStatus = storedReviewStatus,
+                    isTruncatedName = e.isTruncatedName,
+                    isPossibleDuplicate = e.isPossibleDuplicate,
+                    matchedDedupKey = eval.matchedLocal?.dedupKey,
+                    importedAtMillis = now,
+                    updatedAtMillis = now
+                )
+            }
+            if (referenceEntities.isNotEmpty()) {
+                referenceEntities.chunked(REFERENCE_BATCH_SIZE).forEach { batch ->
+                    savedReferencesCount += refDao.insertIgnoringDuplicates(batch).count { it != -1L }
+                }
+            }
+
+            // 2. Proses HANYA kandidat yang lolos pencocokan eksak, non-uncertain, non-terpotong, dan unik.
             for (item in plan.matchedCandidates) {
                 val existing = dao.getByDedupKey(item.dedupKey)
                 when {
@@ -138,7 +185,6 @@ class RecoveryCenterManager(
                         if (rowId != -1L) {
                             markedUploadedNew++
                         } else {
-                            // Terjadi insert paralel: evaluasi ulang secara aman tanpa menimpa UPLOADED/UPLOADING.
                             val updated = dao.markRecoveredUploadedIfSafe(
                                 dedupKey = item.dedupKey,
                                 nowMillis = now
@@ -162,7 +208,7 @@ class RecoveryCenterManager(
                 }
             }
 
-            // 2. Pastikan file ambigu tetap aman sebagai PENDING jika belum ada di Room (JANGAN tandai UPLOADED).
+            // 3. Pastikan file ambigu tetap aman sebagai PENDING jika belum ada di Room (JANGAN tandai UPLOADED).
             for (item in plan.ambiguousItems) {
                 val rowId = dao.insertSingleIgnoring(
                     item.toEntity(
@@ -174,7 +220,7 @@ class RecoveryCenterManager(
                 if (rowId != -1L) enqueuedPending++
             }
 
-            // 3. Pastikan media lokal di luar JSON (termasuk size-mismatch) masuk antrean PENDING tanpa menimpa status lama.
+            // 4. Pastikan media lokal di luar kecocokan eksak (termasuk uncertain/estimasi/size-mismatch) tetap aman sebagai PENDING.
             for (item in plan.localNotInJson) {
                 val rowId = dao.insertSingleIgnoring(
                     item.toEntity(
@@ -188,11 +234,15 @@ class RecoveryCenterManager(
         }
 
         return RecoveryApplyResult(
+            savedReferencesCount = savedReferencesCount,
             markedUploadedNew = markedUploadedNew,
             promotedToUploaded = promotedToUploaded,
             enqueuedPending = enqueuedPending,
             protectedAlreadyUploaded = protectedAlreadyUploaded,
             protectedCurrentlyUploading = protectedCurrentlyUploading,
+            needsReviewCount = plan.needsReviewCount,
+            uncertainCount = plan.uncertainCount,
+            possibleDuplicatesCount = plan.possibleDuplicatesCount,
             keptAmbiguousCount = plan.ambiguousItems.size,
             sizeMismatchCount = plan.sizeMismatchCount,
             notFoundJsonCount = plan.notFoundCount,
@@ -246,5 +296,6 @@ class RecoveryCenterManager(
 
     companion object {
         private const val MAX_JSON_FILE_BYTES = 32L * 1024L * 1024L
+        private const val REFERENCE_BATCH_SIZE = 200
     }
 }
