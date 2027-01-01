@@ -22,7 +22,9 @@ data class BackupSettings(
     val networkMode: BackupNetworkMode = BackupNetworkMode.WIFI_ONLY,
     val isPaused: Boolean = false,
     val lastScanAtMillis: Long = 0L,
-    val lastScanFoundCount: Int = 0
+    val lastScanFoundCount: Int = 0,
+    val lastScanNewCount: Int = 0,
+    val floodWaitUntilMillis: Long = 0L
 )
 
 private val Context.backupSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -39,7 +41,9 @@ class BackupSettingsRepository(private val context: Context) {
             networkMode = mode,
             isPaused = prefs[KEY_PAUSED] ?: false,
             lastScanAtMillis = prefs[KEY_LAST_SCAN_AT] ?: 0L,
-            lastScanFoundCount = prefs[KEY_LAST_SCAN_COUNT] ?: 0
+            lastScanFoundCount = prefs[KEY_LAST_SCAN_COUNT] ?: 0,
+            lastScanNewCount = prefs[KEY_LAST_SCAN_NEW_COUNT] ?: 0,
+            floodWaitUntilMillis = prefs[KEY_FLOOD_WAIT_UNTIL] ?: 0L
         )
     }
 
@@ -57,10 +61,23 @@ class BackupSettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun recordScan(timestampMillis: Long, foundCount: Int) {
+    suspend fun recordScan(timestampMillis: Long, foundCount: Int, newCount: Int) {
         context.backupSettingsDataStore.edit { prefs ->
             prefs[KEY_LAST_SCAN_AT] = timestampMillis
             prefs[KEY_LAST_SCAN_COUNT] = foundCount
+            prefs[KEY_LAST_SCAN_NEW_COUNT] = newCount
+        }
+    }
+
+    suspend fun setFloodWaitUntil(untilMillis: Long) {
+        context.backupSettingsDataStore.edit { prefs ->
+            prefs[KEY_FLOOD_WAIT_UNTIL] = untilMillis.coerceAtLeast(0L)
+        }
+    }
+
+    suspend fun clearFloodWait() {
+        context.backupSettingsDataStore.edit { prefs ->
+            prefs[KEY_FLOOD_WAIT_UNTIL] = 0L
         }
     }
 
@@ -69,5 +86,7 @@ class BackupSettingsRepository(private val context: Context) {
         private val KEY_PAUSED = booleanPreferencesKey("is_paused")
         private val KEY_LAST_SCAN_AT = longPreferencesKey("last_scan_at_millis")
         private val KEY_LAST_SCAN_COUNT = intPreferencesKey("last_scan_found_count")
+        private val KEY_LAST_SCAN_NEW_COUNT = intPreferencesKey("last_scan_new_count")
+        private val KEY_FLOOD_WAIT_UNTIL = longPreferencesKey("flood_wait_until_millis")
     }
 }

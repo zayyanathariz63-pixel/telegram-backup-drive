@@ -181,3 +181,53 @@ test('highlightLines preserves exact line count across Kotlin, Gradle, and Shell
   const shLines = highlightLines(buildSh.content, buildSh.language);
   assert.equal(shLines.length, countLines(buildSh.content));
 });
+
+test('Smart Backup Engine invariants are enforced across Kotlin sources', () => {
+  const byPath = (rel: string) => {
+    const file = PROJECT_FILES.find((f) => f.path === rel);
+    assert.ok(file, `Missing file: ${rel}`);
+    return file.content;
+  };
+
+  const appDb = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/AppDatabase.kt');
+  assert.ok(appDb.includes('version = 2'));
+  assert.ok(appDb.includes('MIGRATION_1_2'));
+  assert.ok(!appDb.includes('fallbackToDestructiveMigration'));
+
+  const dao = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/UploadQueueDao.kt');
+  assert.ok(dao.includes('OnConflictStrategy.IGNORE'));
+  assert.ok(dao.includes('getNextPending()'));
+  assert.ok(dao.includes('getNextRetryableFailed('));
+  assert.ok(dao.includes('deferToPending('));
+  assert.ok(dao.includes('markFailedWithBackoff('));
+
+  const scheduler = byPath('app/src/main/java/id/tmpa/telegramautobackup/work/BackupScheduler.kt');
+  assert.ok(scheduler.includes('SCAN_PERIODIC_WORK_NAME'));
+  assert.ok(scheduler.includes('UPLOAD_CONTINUATION_WORK_NAME'));
+  assert.ok(scheduler.includes('UPLOAD_RETRY_WORK_NAME'));
+  const scanBlock = scheduler.slice(
+    scheduler.indexOf('fun syncScanSchedule'),
+    scheduler.indexOf('fun syncUploadSchedule')
+  );
+  assert.ok(!scanBlock.includes('setConstraints('), 'Offline scanner must have zero network constraints');
+
+  const tdClient = byPath('app/src/main/java/id/tmpa/telegramautobackup/tdlib/TdClientManager.kt');
+  assert.ok(tdClient.includes('checkMessageStatus('));
+  assert.ok(tdClient.includes('TdApi.GetMessageLocally'));
+  assert.ok(tdClient.includes('TdApi.GetMessage('));
+  assert.ok(tdClient.includes('TdTimeoutWithMessageException'));
+
+  const worker = byPath('app/src/main/java/id/tmpa/telegramautobackup/work/MediaBackupWorker.kt');
+  assert.ok(!worker.includes('MAX_ITEMS_PER_RUN = 15'));
+  assert.ok(worker.includes('enqueueContinuationUpload('));
+  assert.ok(worker.includes('uploadMutex'));
+  assert.ok(worker.includes('FLOOD_WAIT'));
+  assert.ok(worker.includes('NonCancellable'));
+
+  const manifest = byPath('app/src/main/AndroidManifest.xml');
+  assert.ok(manifest.includes('RECEIVE_BOOT_COMPLETED'));
+  assert.ok(manifest.includes('BootCompletedReceiver'));
+
+  assert.ok(byPath('app/src/test/java/id/tmpa/telegramautobackup/SmartBackupPolicyTest.kt').includes('parsesFloodWaitFromTelegramAndRespectsBuffer'));
+});
+

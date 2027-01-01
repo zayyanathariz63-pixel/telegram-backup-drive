@@ -46,6 +46,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import id.tmpa.telegramautobackup.data.db.QueueCounts
@@ -55,6 +59,7 @@ import id.tmpa.telegramautobackup.data.settings.BackupNetworkMode
 import id.tmpa.telegramautobackup.data.settings.BackupSettings
 import id.tmpa.telegramautobackup.tdlib.TdAuthState
 import id.tmpa.telegramautobackup.tdlib.TdConnectionStatus
+import id.tmpa.telegramautobackup.work.NetworkAvailability
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -77,6 +82,7 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
     val context = LocalContext.current
     val authState by viewModel.authState.collectAsStateWithLifecycle()
     val connectionStatus by viewModel.connectionStatus.collectAsStateWithLifecycle()
+    val networkAvailability by viewModel.networkAvailability.collectAsStateWithLifecycle()
     val tdError by viewModel.tdError.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val queueCounts by viewModel.queueCounts.collectAsStateWithLifecycle()
@@ -85,10 +91,22 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
     val actionMessage by viewModel.actionMessage.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onAppResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val mediaPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         viewModel.refreshPermissions()
+        viewModel.onAppResumed()
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -173,7 +191,8 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
         item {
             QueueSummaryCard(
                 counts = queueCounts,
-                settings = settings
+                settings = settings,
+                networkAvailability = networkAvailability
             )
         }
 
@@ -586,15 +605,27 @@ private fun ControlsCard(
 }
 
 @Composable
-private fun QueueSummaryCard(counts: QueueCounts, settings: BackupSettings) {
-    val dateFormat = remember { SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()) }
+private fun QueueSummaryCard(
+    counts: QueueCounts,
+    settings: BackupSettings,
+    networkAvailability: NetworkAvailability
+) {
+    val dateFormat = remember { SimpleDateFormat("dd MMM HH:mm:ss", Locale.getDefault()) }
+    val now = System.currentTimeMillis()
+    val waitingNetwork = !networkAvailability.isAllowedFor(settings.networkMode) &&
+        (counts.pending > 0 || counts.failed > 0)
+    val effectiveNextRetryAt = maxOf(
+        counts.nextRetryAtMillis,
+        if (settings.floodWaitUntilMillis > now) settings.floodWaitUntilMillis else 0L
+    )
+
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "Status Antrean Upload",
+                text = "Monitoring Smart Backup Engine",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium
             )
@@ -602,27 +633,96 @@ private fun QueueSummaryCard(counts: QueueCounts, settings: BackupSettings) {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                CountColumn("Menunggu", counts.pending)
-                CountColumn("Unggah", counts.uploading)
+                CountColumn("Total", counts.total)
                 CountColumn("Terkirim", counts.uploaded)
+                CountColumn("Pending", counts.pending)
+                CountColumn("Upload", counts.uploading)
                 CountColumn("Gagal", counts.failed)
             }
+            if (counts.skipped > 0) {
+                Text(
+                    text = "Dilewati (file hilang/tidak terbaca): ${counts.skipped}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             HorizontalDivider()
-            val scanInfo = if (settings.lastScanAtMillis > 0L) {
-                "Pemindaian terakhir: ${dateFormat.format(Date(settings.lastScanAtMillis))} · ${settings.lastScanFoundCount} media terbaca"
+
+            val networkLabel = when {
+                networkAvailability == NetworkAvailability.OFFLINE ->
+                    "Jaringan: offline (antrean aman, menunggu jaringan)"
+                waitingNetwork && settings.networkMode == BackupNetworkMode.WIFI_ONLY ->
+                    "Jaringan: menunggu Wi-Fi unmetered (saat ini data seluler)"
+                networkAvailability == NetworkAvailability.WIFI_UNMETERED ->
+                    "Jaringan: Wi-Fi siap untuk upload"
+                else ->
+                    "Jaringan: terhubung (sesuai mode)"
+            }
+            Text(
+                text = networkLabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (waitingNetwork) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+
+            val waitingQueueText = if (waitingNetwork) {
+                "Menunggu jaringan: ${counts.pending + counts.failed} media siap dilanjutkan otomatis"
             } else {
-                "Belum ada pemindaian yang tercatat."
+                "Menunggu jaringan: 0"
+            }
+            Text(
+                text = waitingQueueText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            val retryText = when {
+                settings.floodWaitUntilMillis > now ->
+                    "Retry berikutnya (FLOOD_WAIT): ${dateFormat.format(Date(settings.floodWaitUntilMillis))}"
+                effectiveNextRetryAt > 0L ->
+                    "Retry berikutnya: ${dateFormat.format(Date(effectiveNextRetryAt))}"
+                else ->
+                    "Retry berikutnya: tidak ada"
+            }
+            Text(
+                text = retryText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            val scanInfo = if (settings.lastScanAtMillis > 0L) {
+                "Pemindaian terakhir: ${dateFormat.format(Date(settings.lastScanAtMillis))} · ${settings.lastScanFoundCount} media ditemukan (${settings.lastScanNewCount} baru)"
+            } else {
+                "Pemindaian terakhir: belum tercatat."
             }
             Text(
                 text = scanInfo,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
             Text(
-                text = if (settings.isPaused) "Penjadwalan: dijeda" else "Penjadwalan: aktif (WorkManager)",
+                text = if (settings.isPaused) {
+                    "Penjadwalan upload: dijeda (scan offline tetap aktif)"
+                } else {
+                    "Penjadwalan: aktif (scan offline + continuation upload)"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            if (!counts.lastError.isNullOrBlank()) {
+                Text(
+                    text = "Error terakhir: ${counts.lastError}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

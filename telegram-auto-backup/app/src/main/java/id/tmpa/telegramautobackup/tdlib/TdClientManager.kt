@@ -12,6 +12,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
@@ -341,11 +342,88 @@ class TdClientManager(
         }
         if (sendingState is TdApi.MessageSendingStateFailed) {
             throw TdException(
-                sendingState.error.code,
-                sendingState.error.message
+                code = sendingState.error.code,
+                message = sendingState.error.message,
+                retryAfterSeconds = sendingState.retryAfter
             )
         }
 
+        return awaitMessageCompletion(
+            localMessageId = localMessageId,
+            tdFileId = tdFileId,
+            timeoutMs = UPLOAD_TIMEOUT_MS,
+            onProgress = onProgress
+        )
+    }
+
+    /**
+     * Memeriksa status pesan TDLib secara resmi sebelum mengirim ulang,
+     * untuk mencegah duplikasi upload setelah timeout atau proses aplikasi terhenti.
+     */
+    suspend fun checkMessageStatus(localMessageId: Long): TdMessageCheckResult {
+        val account = ensureAccountAndSavedMessages()
+        val message = try {
+            sendRequest(TdApi.GetMessageLocally(account.savedMessagesChatId, localMessageId))
+        } catch (tdErr: TdException) {
+            if (tdErr.code == 404) {
+                return TdMessageCheckResult.NotFound
+            }
+            try {
+                sendRequest(TdApi.GetMessage(account.savedMessagesChatId, localMessageId))
+            } catch (remoteErr: TdException) {
+                return if (remoteErr.code == 404) {
+                    TdMessageCheckResult.NotFound
+                } else {
+                    TdMessageCheckResult.Failed(
+                        code = remoteErr.code,
+                        message = remoteErr.message,
+                        retryAfterSeconds = remoteErr.retryAfterSeconds
+                    )
+                }
+            }
+        }
+
+        return when (val state = message.sendingState) {
+            null -> TdMessageCheckResult.Sent(remoteMessageId = message.id)
+            is TdApi.MessageSendingStatePending -> TdMessageCheckResult.StillSending(
+                localMessageId = message.id,
+                tdFileId = extractUploadingFileId(message.content)
+            )
+            is TdApi.MessageSendingStateFailed -> TdMessageCheckResult.Failed(
+                code = state.error.code,
+                message = state.error.message,
+                retryAfterSeconds = state.retryAfter
+            )
+            else -> TdMessageCheckResult.StillSending(
+                localMessageId = message.id,
+                tdFileId = extractUploadingFileId(message.content)
+            )
+        }
+    }
+
+    /**
+     * Menunggu penyelesaian pesan yang masih berstatus sending di TDLib tanpa mengirim ulang.
+     */
+    suspend fun awaitPendingMessageUpload(
+        localMessageId: Long,
+        tdFileId: Int?,
+        onProgress: (uploadedBytes: Long) -> Unit,
+        timeoutMs: Long = PENDING_RECHECK_TIMEOUT_MS
+    ): MediaUploadResult {
+        return awaitMessageCompletion(
+            localMessageId = localMessageId,
+            tdFileId = tdFileId,
+            timeoutMs = timeoutMs,
+            onProgress = onProgress
+        )
+    }
+
+    private suspend fun awaitMessageCompletion(
+        localMessageId: Long,
+        tdFileId: Int?,
+        timeoutMs: Long,
+        onProgress: (uploadedBytes: Long) -> Unit
+    ): MediaUploadResult {
         val deferred = CompletableDeferred<TdApi.Message>()
         pendingByMessageId[localMessageId] = PendingMessageUpload(deferred, onProgress)
         if (tdFileId != null) {
@@ -353,13 +431,19 @@ class TdClientManager(
         }
 
         return try {
-            val completed = withTimeout(UPLOAD_TIMEOUT_MS) {
+            val completed = withTimeout(timeoutMs) {
                 deferred.await()
             }
             MediaUploadResult(
                 localMessageId = localMessageId,
                 remoteMessageId = completed.id,
                 tdFileId = tdFileId
+            )
+        } catch (tce: TimeoutCancellationException) {
+            throw TdTimeoutWithMessageException(
+                localMessageId = localMessageId,
+                tdFileId = tdFileId,
+                message = tce.message ?: "Batas waktu menunggu konfirmasi upload TDLib tercapai."
             )
         } finally {
             pendingByMessageId.remove(localMessageId)
@@ -407,8 +491,13 @@ class TdClientManager(
             }
             is TdApi.UpdateMessageSendFailed -> {
                 val pending = pendingByMessageId.remove(update.oldMessageId)
+                val failedState = update.message?.sendingState as? TdApi.MessageSendingStateFailed
                 pending?.deferred?.completeExceptionally(
-                    TdException(update.error.code, update.error.message)
+                    TdException(
+                        code = update.error.code,
+                        message = update.error.message,
+                        retryAfterSeconds = failedState?.retryAfter ?: 0.0
+                    )
                 )
             }
         }
@@ -560,6 +649,7 @@ class TdClientManager(
     }
 
     companion object {
-        private const val UPLOAD_TIMEOUT_MS = 20L * 60L * 1000L
+        private const val UPLOAD_TIMEOUT_MS = 10L * 60L * 1000L
+        private const val PENDING_RECHECK_TIMEOUT_MS = 90L * 1000L
     }
 }

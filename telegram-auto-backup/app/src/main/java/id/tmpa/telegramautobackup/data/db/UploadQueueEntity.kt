@@ -9,7 +9,9 @@ import androidx.room.PrimaryKey
     indices = [
         Index(value = ["dedupKey"], unique = true),
         Index(value = ["status"]),
-        Index(value = ["dateAddedSeconds"])
+        Index(value = ["dateAddedSeconds"]),
+        Index(value = ["nextRetryAtMillis"]),
+        Index(value = ["status", "nextRetryAtMillis", "dateAddedSeconds"])
     ]
 )
 data class UploadQueueEntity(
@@ -32,6 +34,9 @@ data class UploadQueueEntity(
     val tdLocalMessageId: Long? = null,
     val tdRemoteMessageId: Long? = null,
     val lastError: String? = null,
+    val errorCategory: String? = null,
+    val nextRetryAtMillis: Long = 0L,
+    val lastAttemptAtMillis: Long = 0L,
     val createdAtMillis: Long,
     val updatedAtMillis: Long
 )

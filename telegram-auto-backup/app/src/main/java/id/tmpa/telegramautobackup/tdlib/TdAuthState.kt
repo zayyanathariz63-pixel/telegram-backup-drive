@@ -47,8 +47,26 @@ sealed interface TdAuthState {
 
 class TdException(
     val code: Int,
-    override val message: String
+    override val message: String,
+    val retryAfterSeconds: Double = 0.0
 ) : RuntimeException("TDLib error ($code): $message")
+
+class TdTimeoutWithMessageException(
+    val localMessageId: Long,
+    val tdFileId: Int?,
+    override val message: String
+) : RuntimeException(message)
+
+sealed interface TdMessageCheckResult {
+    data class Sent(val remoteMessageId: Long) : TdMessageCheckResult
+    data class StillSending(val localMessageId: Long, val tdFileId: Int?) : TdMessageCheckResult
+    data class Failed(
+        val code: Int,
+        val message: String,
+        val retryAfterSeconds: Double
+    ) : TdMessageCheckResult
+    data object NotFound : TdMessageCheckResult
+}
 
 data class MediaUploadResult(
     val localMessageId: Long,
