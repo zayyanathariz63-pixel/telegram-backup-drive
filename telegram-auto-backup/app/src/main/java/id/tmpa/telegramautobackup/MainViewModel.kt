@@ -1,6 +1,7 @@
 package id.tmpa.telegramautobackup
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -344,10 +345,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun addSafFolder(treeUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                app.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            settingsRepo.addSafFolderUri(treeUri.toString())
+            _actionMessage.value = "Folder SAF ditambahkan. Memindai semua file di dalamnya..."
+            scanAndBackupNow()
+        }
+    }
+
+    fun addSafFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            uris.forEach { uri ->
+                runCatching {
+                    app.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
+            settingsRepo.addSafFileUris(uris.map { it.toString() })
+            _actionMessage.value = "${uris.size} file SAF ditambahkan. Memindai dan menyiapkan antrean..."
+            scanAndBackupNow()
+        }
+    }
+
+    fun clearSafSources() {
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsRepo.clearSafSources()
+            _actionMessage.value = "Daftar sumber SAF dibersihkan (record database dan file yang sudah terunggah tetap aman)."
+        }
+    }
+
     fun scanAndBackupNow() {
         viewModelScope.launch(Dispatchers.IO) {
-            if (!MediaPermissionHelper.hasAnyMediaAccess(app)) {
-                _actionMessage.value = "Izinkan akses Gallery terlebih dahulu."
+            val currentSettingsBefore = settingsRepo.current()
+            val hasSaf = currentSettingsBefore.safFolderUris.isNotEmpty() || currentSettingsBefore.safFileUris.isNotEmpty()
+            if (!MediaPermissionHelper.hasAnyMediaAccess(app) && !hasSaf) {
+                _actionMessage.value = "Izinkan akses MediaStore atau pilih folder/file lewat SAF terlebih dahulu."
                 return@launch
             }
             _isBusy.value = true
@@ -363,16 +404,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     ""
                 }
+                val safSuffix = if (outcome.safItemsFound > 0) {
+                    " (${outcome.safItemsFound} dari SAF)"
+                } else {
+                    ""
+                }
                 _actionMessage.value = when {
                     currentSettings.isPaused ->
-                        "Scan offline selesai: ${outcome.totalFound} media (${outcome.newlyInserted} baru).$refSuffix Upload sedang dijeda."
+                        "Scan offline selesai: ${outcome.totalFound} file$safSuffix (${outcome.newlyInserted} baru).$refSuffix Upload sedang dijeda."
                     !networkAllowed ->
-                        "Scan offline selesai: ${outcome.totalFound} media (${outcome.newlyInserted} baru).$refSuffix Tersimpan ke antrean & menunggu jaringan."
+                        "Scan offline selesai: ${outcome.totalFound} file$safSuffix (${outcome.newlyInserted} baru).$refSuffix Tersimpan ke antrean & menunggu jaringan."
                     else ->
-                        "Scan selesai: ${outcome.totalFound} media (${outcome.newlyInserted} baru).$refSuffix Upload dijadwalkan."
+                        "Scan selesai: ${outcome.totalFound} file$safSuffix (${outcome.newlyInserted} baru).$refSuffix Upload dijadwalkan."
                 }
             } catch (t: Throwable) {
-                _actionMessage.value = t.message ?: "Gagal memindai Gallery."
+                _actionMessage.value = t.message ?: "Gagal memindai file."
             } finally {
                 _isBusy.value = false
             }

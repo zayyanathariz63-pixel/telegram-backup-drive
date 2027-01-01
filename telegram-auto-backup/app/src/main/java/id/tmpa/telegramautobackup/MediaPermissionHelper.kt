@@ -19,11 +19,13 @@ object MediaPermissionHelper {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO,
                 Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
             )
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
-                Manifest.permission.READ_MEDIA_VIDEO
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
             )
             else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
@@ -34,12 +36,13 @@ object MediaPermissionHelper {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
                 val images = isGranted(context, Manifest.permission.READ_MEDIA_IMAGES)
                 val videos = isGranted(context, Manifest.permission.READ_MEDIA_VIDEO)
+                val audio = isGranted(context, Manifest.permission.READ_MEDIA_AUDIO)
                 val selected = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
                     isGranted(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
 
                 when {
-                    images && videos -> MediaAccessStatus.FULL_GRANTED
-                    images || videos || selected -> MediaAccessStatus.PARTIAL_SELECTED
+                    images && videos && audio -> MediaAccessStatus.FULL_GRANTED
+                    images || videos || audio || selected -> MediaAccessStatus.PARTIAL_SELECTED
                     else -> MediaAccessStatus.DENIED
                 }
             }

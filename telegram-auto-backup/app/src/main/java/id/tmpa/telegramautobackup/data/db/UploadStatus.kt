@@ -11,7 +11,12 @@ enum class UploadStatus {
 
 enum class MediaKind {
     PHOTO,
-    VIDEO
+    VIDEO,
+    AUDIO,
+    DOCUMENT,
+    ARCHIVE,
+    APP_DEV,
+    OTHER
 }
 
 enum class UploadErrorCategory {

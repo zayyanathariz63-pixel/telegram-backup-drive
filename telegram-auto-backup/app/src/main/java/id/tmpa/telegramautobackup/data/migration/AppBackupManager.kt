@@ -415,6 +415,9 @@ class AppBackupManager(
                 val lastAttemptCol = cursor.getColumnIndex("lastAttemptAtMillis")
                 val createdCol = cursor.getColumnIndexOrThrow("createdAtMillis")
                 val updatedCol = cursor.getColumnIndexOrThrow("updatedAtMillis")
+                val extCol = cursor.getColumnIndex("fileExtension")
+                val sourceTypeCol = cursor.getColumnIndex("sourceType")
+                val lastModCol = cursor.getColumnIndex("lastModifiedSeconds")
 
                 while (cursor.moveToNext()) {
                     rows += UploadQueueEntity(
@@ -440,7 +443,10 @@ class AppBackupManager(
                         nextRetryAtMillis = if (nextRetryCol >= 0 && !cursor.isNull(nextRetryCol)) cursor.getLong(nextRetryCol) else 0L,
                         lastAttemptAtMillis = if (lastAttemptCol >= 0 && !cursor.isNull(lastAttemptCol)) cursor.getLong(lastAttemptCol) else 0L,
                         createdAtMillis = cursor.getLong(createdCol),
-                        updatedAtMillis = cursor.getLong(updatedCol)
+                        updatedAtMillis = cursor.getLong(updatedCol),
+                        fileExtension = if (extCol >= 0 && !cursor.isNull(extCol)) cursor.getString(extCol) else "",
+                        sourceType = if (sourceTypeCol >= 0 && !cursor.isNull(sourceTypeCol)) cursor.getString(sourceTypeCol) else "MEDIA_STORE",
+                        lastModifiedSeconds = if (lastModCol >= 0 && !cursor.isNull(lastModCol)) cursor.getLong(lastModCol) else 0L
                     )
                 }
             }

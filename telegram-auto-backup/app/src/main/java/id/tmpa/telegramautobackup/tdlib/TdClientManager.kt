@@ -314,6 +314,32 @@ class TdClientManager(
         )
     }
 
+    /**
+     * Mengunggah file jenis apa pun (PDF, DOCX, PPTX, XLSX, ZIP, RAR, 7Z, MP3, WAV, APK, AAB,
+     * JSON, XML, HTML, CSS, JS, SQL, GIF, HEIC, MKV, AVI, WEBM, file tanpa ekstensi, dll.)
+     * sebagai dokumen Telegram asli agar nama file, ekstensi, dan isi biner tetap utuh.
+     */
+    suspend fun uploadDocumentToSavedMessages(
+        localPath: String,
+        caption: String,
+        onMessageQueued: (localMessageId: Long, tdFileId: Int?) -> Unit,
+        onProgress: (uploadedBytes: Long) -> Unit
+    ): MediaUploadResult {
+        val account = ensureAccountAndSavedMessages()
+        val content = TdApi.InputMessageDocument().apply {
+            document = TdApi.InputFileLocal(localPath)
+            thumbnail = null
+            disableContentTypeDetection = true
+            this.caption = TdApi.FormattedText(caption, emptyArray())
+        }
+        return sendMediaMessage(
+            chatId = account.savedMessagesChatId,
+            content = content,
+            onMessageQueued = onMessageQueued,
+            onProgress = onProgress
+        )
+    }
+
     private suspend fun sendMediaMessage(
         chatId: Long,
         content: TdApi.InputMessageContent,
@@ -501,6 +527,8 @@ class TdClientManager(
                 it.width.toLong() * it.height.toLong()
             }?.photo?.id
             is TdApi.MessageVideo -> content.video.video.id
+            is TdApi.MessageDocument -> content.document.document.id
+            is TdApi.MessageAudio -> content.audio.audio.id
             else -> null
         }
     }

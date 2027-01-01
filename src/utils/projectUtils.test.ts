@@ -126,6 +126,7 @@ test('parseManifestSummary extracts Android 13+/14+ media and dataSync permissio
     'android.permission.ACCESS_NETWORK_STATE',
     'android.permission.READ_MEDIA_IMAGES',
     'android.permission.READ_MEDIA_VIDEO',
+    'android.permission.READ_MEDIA_AUDIO',
     'android.permission.READ_MEDIA_VISUAL_USER_SELECTED',
     'android.permission.READ_EXTERNAL_STORAGE',
     'android.permission.POST_NOTIFICATIONS',
@@ -190,9 +191,10 @@ test('Smart Backup Engine invariants are enforced across Kotlin sources', () => 
   };
 
   const appDb = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/AppDatabase.kt');
-  assert.ok(appDb.includes('version = 3'));
+  assert.ok(appDb.includes('version = 4'));
   assert.ok(appDb.includes('MIGRATION_1_2'));
   assert.ok(appDb.includes('MIGRATION_2_3'));
+  assert.ok(appDb.includes('MIGRATION_3_4'));
   assert.ok(appDb.includes('imported_recovery_references'));
   assert.ok(!appDb.includes('fallbackToDestructiveMigration'));
 
@@ -398,3 +400,61 @@ test('Smart Parallel Upload invariants are enforced across policy, DAO, TDLib, w
   assert.ok(testFile.includes('scenario8_uploadedItemsAreNeverReUploaded'));
   assert.ok(testFile.includes('scenario9_atomicClaimPreventsTwoWorkersFromClaimingSameFile'));
 });
+
+test('Universal File Backup invariants cover MediaStore Files, SAF, TDLib Document, Room v4, and tests', () => {
+  const byPath = (rel: string) => {
+    const file = PROJECT_FILES.find((f) => f.path === rel);
+    assert.ok(file, `Missing file: ${rel}`);
+    return file.content;
+  };
+
+  const manifest = byPath('app/src/main/AndroidManifest.xml');
+  assert.ok(manifest.includes('android.permission.READ_MEDIA_AUDIO'));
+  assert.ok(!manifest.includes('MANAGE_EXTERNAL_STORAGE'), 'Must remain compliant with Android Scoped Storage');
+
+  const classifier = byPath('app/src/main/java/id/tmpa/telegramautobackup/domain/UniversalFileClassifier.kt');
+  for (const ext of ['pdf', 'docx', 'pptx', 'xlsx', 'zip', 'rar', '7z', 'mp3', 'wav', 'flac', 'apk', 'aab', 'json', 'xml', 'html', 'css', 'js', 'sql', 'heic', 'gif', 'mkv', 'avi', 'webm']) {
+    assert.ok(classifier.includes(`"${ext}"`), `Missing extension mapping: ${ext}`);
+  }
+  assert.ok(classifier.includes('sanitizeStagingFileName('));
+  assert.ok(classifier.includes('useLegacyMediaStoreFormula'));
+  assert.ok(classifier.includes('isLikelyUnsupportedTelegramFormatError('));
+
+  const entity = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/UploadQueueEntity.kt');
+  assert.ok(entity.includes('fileExtension'));
+  assert.ok(entity.includes('sourceType'));
+  assert.ok(entity.includes('lastModifiedSeconds'));
+
+  const scanner = byPath('app/src/main/java/id/tmpa/telegramautobackup/MediaScanner.kt');
+  assert.ok(scanner.includes('MediaStore.Audio.Media.EXTERNAL_CONTENT_URI'));
+  assert.ok(scanner.includes('MediaStore.Files.getContentUri("external")'));
+
+  const safScanner = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/SafFileScanner.kt');
+  assert.ok(safScanner.includes('DocumentsContract.buildChildDocumentsUriUsingTree'));
+  assert.ok(safScanner.includes('scanSingleDocumentUri('));
+
+  const tdClient = byPath('app/src/main/java/id/tmpa/telegramautobackup/tdlib/TdClientManager.kt');
+  assert.ok(tdClient.includes('fun uploadDocumentToSavedMessages('));
+  assert.ok(tdClient.includes('TdApi.InputMessageDocument()'));
+  assert.ok(tdClient.includes('disableContentTypeDetection = true'));
+  assert.ok(tdClient.includes('is TdApi.MessageDocument ->'));
+
+  const helper = byPath('app/src/main/java/id/tmpa/telegramautobackup/tdlib/MediaUploadFileHelper.kt');
+  assert.ok(helper.includes('sanitizeStagingFileName(displayName)'));
+
+  const worker = byPath('app/src/main/java/id/tmpa/telegramautobackup/work/MediaBackupWorker.kt');
+  assert.ok(worker.includes('chooseUploadRoute('));
+  assert.ok(worker.includes('uploadDocumentToSavedMessages('));
+  assert.ok(worker.includes('isLikelyUnsupportedTelegramFormatError('));
+
+  const mainActivity = byPath('app/src/main/java/id/tmpa/telegramautobackup/MainActivity.kt');
+  assert.ok(mainActivity.includes('ActivityResultContracts.OpenDocumentTree()'));
+  assert.ok(mainActivity.includes('ActivityResultContracts.OpenMultipleDocuments()'));
+  assert.ok(mainActivity.includes('arrayOf("*/*")'));
+
+  const universalTest = byPath('app/src/test/java/id/tmpa/telegramautobackup/UniversalFileBackupTest.kt');
+  assert.ok(universalTest.includes('classifiesAllRequiredFormatsAndRoutesCorrectly'));
+  assert.ok(universalTest.includes('handlesFilesWithoutExtensionAndPreservesOriginalName'));
+  assert.ok(universalTest.includes('deduplicationDistinguishesSameNameWithDifferentSizesAndPreservesLegacyFormula'));
+});
+

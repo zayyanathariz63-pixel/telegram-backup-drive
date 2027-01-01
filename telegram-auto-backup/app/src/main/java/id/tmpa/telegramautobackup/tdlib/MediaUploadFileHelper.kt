@@ -4,7 +4,8 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.webkit.MimeTypeMap
+import id.tmpa.telegramautobackup.domain.FileUploadRoute
+import id.tmpa.telegramautobackup.domain.UniversalFileClassifier
 import java.io.File
 import java.io.FileNotFoundException
 
@@ -16,9 +17,10 @@ data class StagedMediaFile(
 )
 
 /**
- * Menyalin sementara item MediaStore content:// ke cache internal aplikasi agar
- * dapat diberikan ke TdApi.InputFileLocal dengan aman, sekaligus membaca dimensi
- * gambar atau durasi video. File sementara wajib dihapus setelah upload selesai.
+ * Menyalin sementara file dari MediaStore atau SAF (`content://`) ke subfolder unik di cache internal
+ * aplikasi dengan **nama file asli tetap utuh** (termasuk ekstensi atau tanpa ekstensi), agar
+ * TdApi.InputFileLocal mengirim nama file asli ke Telegram Saved Messages.
+ * File dan subfolder sementara wajib dihapus setelah upload selesai.
  */
 object MediaUploadFileHelper {
 
@@ -27,24 +29,20 @@ object MediaUploadFileHelper {
         uriString: String,
         displayName: String,
         mimeType: String?,
-        isVideo: Boolean,
+        route: FileUploadRoute,
         knownWidth: Int,
         knownHeight: Int,
         knownDurationMillis: Long
     ): StagedMediaFile {
         val uri = Uri.parse(uriString)
-        val stagingDir = File(context.cacheDir, "upload_staging").apply { mkdirs() }
-        val extension = resolveExtension(displayName, mimeType, isVideo)
-        val safeBase = displayName
-            .substringBeforeLast('.')
-            .replace(Regex("[^A-Za-z0-9_-]"), "_")
-            .take(40)
-            .ifBlank { "media" }
-        val target = File(stagingDir, "${System.nanoTime()}_${safeBase}.$extension")
+        val stagingRoot = File(context.cacheDir, STAGING_ROOT_DIR).apply { mkdirs() }
+        val itemDir = File(stagingRoot, "${System.nanoTime()}").apply { mkdirs() }
+        val preservedName = UniversalFileClassifier.sanitizeStagingFileName(displayName)
+        val target = File(itemDir, preservedName)
 
         try {
             val inputStream = context.contentResolver.openInputStream(uri)
-                ?: throw FileNotFoundException("Tidak dapat membuka file media: $displayName")
+                ?: throw FileNotFoundException("Tidak dapat membuka file: $displayName")
             inputStream.use { input ->
                 target.outputStream().use { output ->
                     input.copyTo(output, bufferSize = 64 * 1024)
@@ -52,43 +50,53 @@ object MediaUploadFileHelper {
                 }
             }
             if (target.length() <= 0L) {
-                throw IllegalStateException("File media kosong: $displayName")
+                throw IllegalStateException("File kosong (0 byte): $displayName")
             }
 
             var width = knownWidth
             var height = knownHeight
             var durationSeconds = (knownDurationMillis / 1000L).toInt().coerceAtLeast(0)
 
-            if (isVideo) {
-                if (width <= 0 || height <= 0 || durationSeconds <= 0) {
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        retriever.setDataSource(target.absolutePath)
-                        if (width <= 0) {
-                            width = retriever
-                                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                                ?.toIntOrNull() ?: 0
+            when (route) {
+                FileUploadRoute.VIDEO -> {
+                    if (width <= 0 || height <= 0 || durationSeconds <= 0) {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(target.absolutePath)
+                            if (width <= 0) {
+                                width = retriever
+                                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                                    ?.toIntOrNull() ?: 0
+                            }
+                            if (height <= 0) {
+                                height = retriever
+                                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                                    ?.toIntOrNull() ?: 0
+                            }
+                            if (durationSeconds <= 0) {
+                                val durMs = retriever
+                                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                    ?.toLongOrNull() ?: 0L
+                                durationSeconds = (durMs / 1000L).toInt().coerceAtLeast(0)
+                            }
+                        } catch (_: Throwable) {
+                            // Biarkan nilai dimensi/durasi 0; worker dapat fallback ke DOCUMENT bila perlu.
+                        } finally {
+                            runCatching { retriever.release() }
                         }
-                        if (height <= 0) {
-                            height = retriever
-                                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                                ?.toIntOrNull() ?: 0
-                        }
-                        if (durationSeconds <= 0) {
-                            val durMs = retriever
-                                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                ?.toLongOrNull() ?: 0L
-                            durationSeconds = (durMs / 1000L).toInt().coerceAtLeast(0)
-                        }
-                    } finally {
-                        runCatching { retriever.release() }
                     }
                 }
-            } else if (width <= 0 || height <= 0) {
-                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(target.absolutePath, options)
-                if (options.outWidth > 0) width = options.outWidth
-                if (options.outHeight > 0) height = options.outHeight
+                FileUploadRoute.PHOTO -> {
+                    if (width <= 0 || height <= 0) {
+                        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(target.absolutePath, options)
+                        if (options.outWidth > 0) width = options.outWidth
+                        if (options.outHeight > 0) height = options.outHeight
+                    }
+                }
+                FileUploadRoute.DOCUMENT -> {
+                    // Jangan dekode atau modifikasi file umum; pertahankan isi biner dan nama asli.
+                }
             }
 
             return StagedMediaFile(
@@ -104,33 +112,32 @@ object MediaUploadFileHelper {
     }
 
     fun cleanup(file: File?) {
-        if (file != null && file.exists()) {
-            runCatching { file.delete() }
+        if (file == null) return
+        val parent = file.parentFile
+        runCatching {
+            if (file.exists()) file.delete()
         }
-    }
-
-    fun cleanupOldStagedFiles(context: Context) {
-        val stagingDir = File(context.cacheDir, "upload_staging")
-        if (!stagingDir.isDirectory) return
-        val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
-        stagingDir.listFiles()?.forEach { child ->
-            if (child.lastModified() < cutoff) {
-                runCatching { child.delete() }
+        if (parent != null && parent.name != STAGING_ROOT_DIR && parent.parentFile?.name == STAGING_ROOT_DIR) {
+            runCatching {
+                if (parent.exists() && parent.list().isNullOrEmpty()) {
+                    parent.delete()
+                }
             }
         }
     }
 
-    private fun resolveExtension(displayName: String, mimeType: String?, isVideo: Boolean): String {
-        val fromName = displayName.substringAfterLast('.', "").lowercase()
-        if (fromName.matches(Regex("[a-z0-9]{2,5}"))) {
-            return fromName
+    fun cleanupOldStagedFiles(context: Context) {
+        val stagingRoot = File(context.cacheDir, STAGING_ROOT_DIR)
+        if (!stagingRoot.isDirectory) return
+        val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
+        stagingRoot.listFiles()?.forEach { child ->
+            if (child.lastModified() < cutoff) {
+                runCatching {
+                    if (child.isDirectory) child.deleteRecursively() else child.delete()
+                }
+            }
         }
-        val fromMime = mimeType?.let {
-            MimeTypeMap.getSingleton().getExtensionFromMimeType(it)
-        }?.lowercase()
-        if (!fromMime.isNullOrBlank()) {
-            return fromMime
-        }
-        return if (isVideo) "mp4" else "jpg"
     }
+
+    private const val STAGING_ROOT_DIR = "upload_staging"
 }

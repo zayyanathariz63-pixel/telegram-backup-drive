@@ -5,13 +5,14 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import id.tmpa.telegramautobackup.MediaPermissionHelper
 import id.tmpa.telegramautobackup.TelegramBackupApp
-import id.tmpa.telegramautobackup.data.db.MediaKind
 import id.tmpa.telegramautobackup.data.db.UploadErrorCategory
 import id.tmpa.telegramautobackup.data.db.UploadQueueDao
 import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
 import id.tmpa.telegramautobackup.data.settings.BackupSettingsRepository
 import id.tmpa.telegramautobackup.domain.ActiveUploadProgress
+import id.tmpa.telegramautobackup.domain.FileUploadRoute
 import id.tmpa.telegramautobackup.domain.SmartBackupPolicy
+import id.tmpa.telegramautobackup.domain.UniversalFileClassifier
 import id.tmpa.telegramautobackup.tdlib.MediaUploadFileHelper
 import id.tmpa.telegramautobackup.tdlib.TdAuthState
 import id.tmpa.telegramautobackup.tdlib.TdClientManager
@@ -82,7 +83,8 @@ class MediaBackupWorker(
             return Result.success()
         }
 
-        if (!MediaPermissionHelper.hasAnyMediaAccess(applicationContext)) {
+        val hasSafSources = settings.safFolderUris.isNotEmpty() || settings.safFileUris.isNotEmpty()
+        if (!MediaPermissionHelper.hasAnyMediaAccess(applicationContext) && !hasSafSources) {
             return Result.success()
         }
 
@@ -231,7 +233,8 @@ class MediaBackupWorker(
                             stopLaunchingNew.set(true)
                             break
                         }
-                        if (!MediaPermissionHelper.hasAnyMediaAccess(applicationContext)) {
+                        val liveHasSaf = liveSettings.safFolderUris.isNotEmpty() || liveSettings.safFileUris.isNotEmpty()
+                        if (!MediaPermissionHelper.hasAnyMediaAccess(applicationContext) && !liveHasSaf) {
                             pausedForPermission.set(true)
                             stopLaunchingNew.set(true)
                             break
@@ -401,13 +404,18 @@ class MediaBackupWorker(
         var stagedFile: File? = null
         var lastLinkJob: Job? = null
         try {
-            val isVideo = item.mediaKind == MediaKind.VIDEO.name
+            val route = UniversalFileClassifier.chooseUploadRoute(
+                mediaKind = item.mediaKind,
+                displayName = item.displayName,
+                rawMimeType = item.mimeType,
+                sourceType = item.sourceType
+            )
             val staged = MediaUploadFileHelper.stageForUpload(
                 context = applicationContext,
                 uriString = item.contentUri,
                 displayName = item.displayName,
                 mimeType = item.mimeType,
-                isVideo = isVideo,
+                route = route,
                 knownWidth = item.width,
                 knownHeight = item.height,
                 knownDurationMillis = item.durationMillis
@@ -435,25 +443,54 @@ class MediaBackupWorker(
                 }
             }
 
-            val result = if (isVideo) {
-                tdManager.uploadVideoToSavedMessages(
-                    localPath = staged.file.absolutePath,
-                    caption = item.displayName,
-                    durationSeconds = staged.durationSeconds,
-                    width = staged.width,
-                    height = staged.height,
-                    onMessageQueued = onQueued,
-                    onProgress = onProgress
-                )
-            } else {
-                tdManager.uploadPhotoToSavedMessages(
-                    localPath = staged.file.absolutePath,
-                    caption = item.displayName,
-                    width = staged.width,
-                    height = staged.height,
-                    onMessageQueued = onQueued,
-                    onProgress = onProgress
-                )
+            val caption = UniversalFileClassifier.buildTelegramCaption(
+                displayName = item.displayName,
+                mimeType = item.mimeType,
+                sizeBytes = item.sizeBytes
+            )
+
+            val result = try {
+                when (route) {
+                    FileUploadRoute.VIDEO -> tdManager.uploadVideoToSavedMessages(
+                        localPath = staged.file.absolutePath,
+                        caption = caption,
+                        durationSeconds = staged.durationSeconds,
+                        width = staged.width,
+                        height = staged.height,
+                        onMessageQueued = onQueued,
+                        onProgress = onProgress
+                    )
+                    FileUploadRoute.PHOTO -> tdManager.uploadPhotoToSavedMessages(
+                        localPath = staged.file.absolutePath,
+                        caption = caption,
+                        width = staged.width,
+                        height = staged.height,
+                        onMessageQueued = onQueued,
+                        onProgress = onProgress
+                    )
+                    FileUploadRoute.DOCUMENT -> tdManager.uploadDocumentToSavedMessages(
+                        localPath = staged.file.absolutePath,
+                        caption = caption,
+                        onMessageQueued = onQueued,
+                        onProgress = onProgress
+                    )
+                }
+            } catch (tdErr: TdException) {
+                // Jika Telegram menolak format sebagai foto/video, kirim ulang sebagai dokumen asli tanpa mengubah nama/byte.
+                if (route != FileUploadRoute.DOCUMENT &&
+                    UniversalFileClassifier.isLikelyUnsupportedTelegramFormatError(tdErr.code, tdErr.message)
+                ) {
+                    lastLinkJob?.join()
+                    dao.clearTdMessageLink(item.id, System.currentTimeMillis())
+                    tdManager.uploadDocumentToSavedMessages(
+                        localPath = staged.file.absolutePath,
+                        caption = caption,
+                        onMessageQueued = onQueued,
+                        onProgress = onProgress
+                    )
+                } else {
+                    throw tdErr
+                }
             }
 
             lastLinkJob?.join()
@@ -542,6 +579,17 @@ class MediaBackupWorker(
                     } else {
                         SlotOutcome(item.id, SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS)
                     }
+                }
+                UniversalFileClassifier.isLikelyUnsupportedTelegramFormatError(tdErr.code, tdErr.message) -> {
+                    // File/format tidak didukung Telegram: tandai SKIPPED dengan pesan jelas tanpa menghentikan antrean lain.
+                    dao.clearTdMessageLink(item.id, now)
+                    dao.markSkipped(
+                        id = item.id,
+                        errorCategory = UploadErrorCategory.TDLIB_ERROR.name,
+                        reason = "Format atau file tidak didukung Telegram (${item.mimeType ?: "unknown"}): ${tdErr.message}",
+                        nowMillis = now
+                    )
+                    SlotOutcome(item.id, SlotOutcomeKind.SKIPPED_PERMANENT)
                 }
                 else -> {
                     // Kesalahan non-flood pada satu file: tandai RETRY/FAILED lalu slot langsung ambil file berikutnya.

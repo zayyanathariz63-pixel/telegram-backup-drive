@@ -1,10 +1,12 @@
 package id.tmpa.telegramautobackup.work
 
 import android.content.Context
+import android.net.Uri
+import id.tmpa.telegramautobackup.MediaItem
 import id.tmpa.telegramautobackup.MediaPermissionHelper
 import id.tmpa.telegramautobackup.MediaScanner
+import id.tmpa.telegramautobackup.data.SafFileScanner
 import id.tmpa.telegramautobackup.data.db.AppDatabase
-import id.tmpa.telegramautobackup.data.db.MediaKind
 import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
 import id.tmpa.telegramautobackup.data.db.UploadStatus
 import id.tmpa.telegramautobackup.data.recovery.LocalMediaSnapshot
@@ -22,15 +24,18 @@ data class ScanOutcome(
     val newlyInserted: Int,
     val scannedAtMillis: Long,
     val referenceExactMatches: Int = 0,
-    val referenceNeedsReviewMatches: Int = 0
+    val referenceNeedsReviewMatches: Int = 0,
+    val safItemsFound: Int = 0
 )
 
 /**
- * Mesin pemindaian MediaStore yang 100% OFFLINE.
+ * Mesin pemindaian universal (MediaStore + SAF) yang 100% OFFLINE.
  * - Tidak pernah mensyaratkan koneksi internet.
- * - Memasukkan media baru ke Room secara batch dengan deduplikasi SHA-256 (OnConflictStrategy.IGNORE).
- * - Tidak pernah mengubah record UPLOADED, FAILED, atau SKIPPED yang sudah ada.
- * - Mengevaluasi kecocokan terhadap referensi impor JSON yang tersimpan (read-only, tanpa auto-mark UPLOADED).
+ * - Memasukkan semua jenis file ke SATU antrean Room (upload_queue) dengan deduplikasi SHA-256
+ *   (OnConflictStrategy.IGNORE).
+ * - Tidak pernah mengubah record UPLOADED, RETRY, FAILED, atau SKIPPED yang sudah ada.
+ * - Tetap memindai folder/file SAF yang dipilih pengguna walaupun izin MediaStore gallery belum diberikan.
+ * - Mengevaluasi kecocokan terhadap referensi impor JSON yang tersimpan (read-only).
  */
 class MediaScanRepository(
     private val context: Context,
@@ -41,7 +46,11 @@ class MediaScanRepository(
 
     suspend fun scanAndEnqueue(): ScanOutcome = scanMutex.withLock {
         val now = System.currentTimeMillis()
-        if (!MediaPermissionHelper.hasAnyMediaAccess(context)) {
+        val hasMediaPermission = MediaPermissionHelper.hasAnyMediaAccess(context)
+        val settings = settingsRepository.current()
+        val hasSafSources = settings.safFolderUris.isNotEmpty() || settings.safFileUris.isNotEmpty()
+
+        if (!hasMediaPermission && !hasSafSources) {
             return ScanOutcome(
                 permissionGranted = false,
                 totalFound = 0,
@@ -50,17 +59,39 @@ class MediaScanRepository(
             )
         }
 
-        val scanned = try {
-            MediaScanner(context.contentResolver).scanAll()
-        } catch (_: SecurityException) {
-            return ScanOutcome(
-                permissionGranted = false,
-                totalFound = 0,
-                newlyInserted = 0,
-                scannedAtMillis = now
-            )
+        val combined = LinkedHashMap<String, MediaItem>()
+
+        // 1. Pindai seluruh koleksi MediaStore (Images, Video, Audio, Files).
+        if (hasMediaPermission) {
+            val mediaStoreItems = try {
+                MediaScanner(context.contentResolver).scanAll()
+            } catch (_: SecurityException) {
+                emptyList()
+            }
+            mediaStoreItems.forEach { item ->
+                combined.putIfAbsent(item.computeDedupKey(), item)
+            }
         }
 
+        // 2. Pindai folder & file SAF yang dipilih pengguna secara sah.
+        var safFound = 0
+        settings.safFolderUris.forEach { rawUri ->
+            val treeUri = runCatching { Uri.parse(rawUri) }.getOrNull() ?: return@forEach
+            val folderItems = SafFileScanner.scanTreeUri(context.contentResolver, treeUri)
+            safFound += folderItems.size
+            folderItems.forEach { item ->
+                combined.putIfAbsent(item.computeDedupKey(), item)
+            }
+        }
+        settings.safFileUris.forEach { rawUri ->
+            val docUri = runCatching { Uri.parse(rawUri) }.getOrNull() ?: return@forEach
+            val singleItem = SafFileScanner.scanSingleDocumentUri(context.contentResolver, docUri)
+                ?: return@forEach
+            safFound++
+            combined.putIfAbsent(singleItem.computeDedupKey(), singleItem)
+        }
+
+        val scanned = combined.values.toList()
         val dao = database.uploadQueueDao()
         var insertedTotal = 0
         if (scanned.isNotEmpty()) {
@@ -70,7 +101,7 @@ class MediaScanRepository(
                     contentUri = item.uri.toString(),
                     displayName = item.displayName,
                     mimeType = item.mimeType,
-                    mediaKind = if (item.isVideo) MediaKind.VIDEO.name else MediaKind.PHOTO.name,
+                    mediaKind = item.mediaKind,
                     sizeBytes = item.sizeBytes,
                     dateAddedSeconds = item.dateAddedSeconds,
                     width = item.width,
@@ -78,7 +109,10 @@ class MediaScanRepository(
                     durationMillis = item.durationMillis,
                     status = UploadStatus.PENDING.name,
                     createdAtMillis = now,
-                    updatedAtMillis = now
+                    updatedAtMillis = now,
+                    fileExtension = item.extension,
+                    sourceType = item.sourceType,
+                    lastModifiedSeconds = item.lastModifiedSeconds
                 )
             }
             entities.chunked(INSERT_BATCH_SIZE).forEach { batch ->
@@ -86,7 +120,7 @@ class MediaScanRepository(
             }
         }
 
-        // Cocokkan secara aman dengan referensi JSON yang tersimpan di Room (read-only).
+        // 3. Cocokkan secara aman dengan referensi JSON yang tersimpan di Room (read-only).
         val storedRefs = database.recoveryReferenceDao().getAll()
         val refSummary = if (scanned.isNotEmpty() && storedRefs.isNotEmpty()) {
             val localSnapshots = scanned.map { item ->
@@ -95,7 +129,7 @@ class MediaScanRepository(
                     contentUri = item.uri.toString(),
                     displayName = item.displayName,
                     mimeType = item.mimeType,
-                    mediaKind = if (item.isVideo) MediaKind.VIDEO.name else MediaKind.PHOTO.name,
+                    mediaKind = item.mediaKind,
                     sizeBytes = item.sizeBytes,
                     dateAddedSeconds = item.dateAddedSeconds,
                     width = item.width,
@@ -137,7 +171,8 @@ class MediaScanRepository(
             newlyInserted = insertedTotal,
             scannedAtMillis = now,
             referenceExactMatches = refSummary?.exactMatchesCount ?: 0,
-            referenceNeedsReviewMatches = refSummary?.needsReviewMatchesCount ?: 0
+            referenceNeedsReviewMatches = refSummary?.needsReviewMatchesCount ?: 0,
+            safItemsFound = safFound
         )
     }
 

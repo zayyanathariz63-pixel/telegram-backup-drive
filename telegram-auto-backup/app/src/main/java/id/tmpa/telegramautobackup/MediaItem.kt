@@ -1,7 +1,8 @@
 package id.tmpa.telegramautobackup
 
 import android.net.Uri
-import java.security.MessageDigest
+import id.tmpa.telegramautobackup.data.db.MediaKind
+import id.tmpa.telegramautobackup.domain.UniversalFileClassifier
 
 data class MediaItem(
     val uri: Uri,
@@ -12,14 +13,31 @@ data class MediaItem(
     val isVideo: Boolean = mimeType?.startsWith("video/") == true,
     val width: Int = 0,
     val height: Int = 0,
-    val durationMillis: Long = 0L
+    val durationMillis: Long = 0L,
+    val mediaKind: String = if (isVideo) MediaKind.VIDEO.name else MediaKind.PHOTO.name,
+    val extension: String = UniversalFileClassifier.extractExtension(displayName),
+    val sourceType: String = UniversalFileClassifier.SOURCE_MEDIA_STORE,
+    val lastModifiedSeconds: Long = 0L,
+    val useLegacyDedup: Boolean = true
 ) {
     /**
-     * Kunci deduplikasi stabil berdasarkan identitas URI dan metadata inti item MediaStore.
+     * Kunci deduplikasi SHA-256 stabil.
+     * Item MediaStore Images/Video lama menggunakan rumus identik agar record UPLOADED
+     * yang sudah ada tetap cocok dan tidak diunggah ulang.
      */
     fun computeDedupKey(): String {
-        val raw = "$uri|$displayName|$sizeBytes|$dateAddedSeconds"
-        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
+        val timestampForKey = if (useLegacyDedup) {
+            dateAddedSeconds
+        } else {
+            if (lastModifiedSeconds > 0L) lastModifiedSeconds else dateAddedSeconds
+        }
+        return UniversalFileClassifier.computeUniversalDedupKey(
+            uriIdentity = uri.toString(),
+            displayName = displayName,
+            sizeBytes = sizeBytes,
+            timestampSeconds = timestampForKey,
+            mimeType = mimeType,
+            useLegacyMediaStoreFormula = useLegacyDedup
+        )
     }
 }

@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -29,7 +30,9 @@ data class BackupSettings(
     val lastBackupVerificationStatus: String = "",
     val lastBackupSizeBytes: Long = 0L,
     val lastBackupUploadedCount: Int = 0,
-    val lastBackupUnfinishedCount: Int = 0
+    val lastBackupUnfinishedCount: Int = 0,
+    val safFolderUris: Set<String> = emptySet(),
+    val safFileUris: Set<String> = emptySet()
 )
 
 private val Context.backupSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -53,7 +56,9 @@ class BackupSettingsRepository(private val context: Context) {
             lastBackupVerificationStatus = prefs[KEY_LAST_BACKUP_STATUS].orEmpty(),
             lastBackupSizeBytes = prefs[KEY_LAST_BACKUP_SIZE] ?: 0L,
             lastBackupUploadedCount = prefs[KEY_LAST_BACKUP_UPLOADED] ?: 0,
-            lastBackupUnfinishedCount = prefs[KEY_LAST_BACKUP_UNFINISHED] ?: 0
+            lastBackupUnfinishedCount = prefs[KEY_LAST_BACKUP_UNFINISHED] ?: 0,
+            safFolderUris = prefs[KEY_SAF_FOLDER_URIS] ?: emptySet(),
+            safFileUris = prefs[KEY_SAF_FILE_URIS] ?: emptySet()
         )
     }
 
@@ -131,6 +136,37 @@ class BackupSettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun addSafFolderUri(uriString: String) {
+        if (uriString.isBlank()) return
+        context.backupSettingsDataStore.edit { prefs ->
+            val current = prefs[KEY_SAF_FOLDER_URIS] ?: emptySet()
+            prefs[KEY_SAF_FOLDER_URIS] = current + uriString
+        }
+    }
+
+    suspend fun removeSafFolderUri(uriString: String) {
+        context.backupSettingsDataStore.edit { prefs ->
+            val current = prefs[KEY_SAF_FOLDER_URIS] ?: emptySet()
+            prefs[KEY_SAF_FOLDER_URIS] = current - uriString
+        }
+    }
+
+    suspend fun addSafFileUris(uriStrings: Collection<String>) {
+        val cleaned = uriStrings.filter { it.isNotBlank() }.toSet()
+        if (cleaned.isEmpty()) return
+        context.backupSettingsDataStore.edit { prefs ->
+            val current = prefs[KEY_SAF_FILE_URIS] ?: emptySet()
+            prefs[KEY_SAF_FILE_URIS] = current + cleaned
+        }
+    }
+
+    suspend fun clearSafSources() {
+        context.backupSettingsDataStore.edit { prefs ->
+            prefs[KEY_SAF_FOLDER_URIS] = emptySet()
+            prefs[KEY_SAF_FILE_URIS] = emptySet()
+        }
+    }
+
     companion object {
         private val KEY_NETWORK_MODE = stringPreferencesKey("network_mode")
         private val KEY_PAUSED = booleanPreferencesKey("is_paused")
@@ -143,5 +179,7 @@ class BackupSettingsRepository(private val context: Context) {
         private val KEY_LAST_BACKUP_SIZE = longPreferencesKey("last_backup_size_bytes")
         private val KEY_LAST_BACKUP_UPLOADED = intPreferencesKey("last_backup_uploaded_count")
         private val KEY_LAST_BACKUP_UNFINISHED = intPreferencesKey("last_backup_unfinished_count")
+        private val KEY_SAF_FOLDER_URIS = stringSetPreferencesKey("saf_folder_uris")
+        private val KEY_SAF_FILE_URIS = stringSetPreferencesKey("saf_file_uris")
     }
 }

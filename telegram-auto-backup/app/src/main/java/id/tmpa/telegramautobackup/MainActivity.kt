@@ -124,6 +124,22 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
         }
     }
 
+    val safFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.addSafFolder(treeUri)
+        }
+    }
+
+    val safFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.addSafFiles(uris)
+        }
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -217,7 +233,10 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
                 onSelectNetworkMode = viewModel::setNetworkMode,
                 onTogglePause = { viewModel.setPaused(!settings.isPaused) },
                 onScanAndBackupNow = viewModel::scanAndBackupNow,
-                onRetryFailed = viewModel::retryFailed
+                onRetryFailed = viewModel::retryFailed,
+                onPickSafFolder = { safFolderLauncher.launch(null) },
+                onPickSafFiles = { safFilesLauncher.launch(arrayOf("*/*")) },
+                onClearSafSources = viewModel::clearSafSources
             )
         }
 
@@ -323,18 +342,18 @@ private fun PermissionCard(
                 fontWeight = FontWeight.Medium
             )
             val mediaLabel = when (mediaAccess) {
-                MediaAccessStatus.FULL_GRANTED -> "Izin media: diberikan (semua foto & video)"
-                MediaAccessStatus.PARTIAL_SELECTED -> "Izin media: akses foto/video terpilih (Android 14+)"
-                MediaAccessStatus.DENIED -> "Izin media: belum diberikan"
+                MediaAccessStatus.FULL_GRANTED -> "Izin media: diberikan (foto, video, audio)"
+                MediaAccessStatus.PARTIAL_SELECTED -> "Izin media: sebagian diberikan (Android 13+/14+)"
+                MediaAccessStatus.DENIED -> "Izin media: belum diberikan (folder/file SAF tetap dapat digunakan)"
             }
             Text(mediaLabel, style = MaterialTheme.typography.bodyMedium)
             if (mediaAccess != MediaAccessStatus.FULL_GRANTED) {
                 Button(onClick = onRequestMedia) {
                     Text(
                         if (mediaAccess == MediaAccessStatus.PARTIAL_SELECTED) {
-                            "Ubah / Perluas Akses Gallery"
+                            "Ubah / Perluas Akses Media"
                         } else {
-                            "Izinkan akses Gallery"
+                            "Izinkan Akses Media"
                         }
                     )
                 }
@@ -621,15 +640,19 @@ private fun ControlsCard(
     onSelectNetworkMode: (BackupNetworkMode) -> Unit,
     onTogglePause: () -> Unit,
     onScanAndBackupNow: () -> Unit,
-    onRetryFailed: () -> Unit
+    onRetryFailed: () -> Unit,
+    onPickSafFolder: () -> Unit,
+    onPickSafFiles: () -> Unit,
+    onClearSafSources: () -> Unit
 ) {
+    val hasSafSources = settings.safFolderUris.isNotEmpty() || settings.safFileUris.isNotEmpty()
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "Pengaturan Backup",
+                text = "Pengaturan Universal Backup",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium
             )
@@ -647,13 +670,54 @@ private fun ControlsCard(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    enabled = hasMediaAccess && !isBusy,
+                    enabled = (hasMediaAccess || hasSafSources) && !isBusy,
                     onClick = onScanAndBackupNow
                 ) {
                     Text("Scan & Backup")
                 }
                 OutlinedButton(onClick = onTogglePause) {
                     Text(if (settings.isPaused) "Lanjutkan" else "Jeda")
+                }
+            }
+            HorizontalDivider()
+            Text(
+                text = "Backup Semua Jenis File (SAF): PDF, DOCX, PPTX, XLSX, ZIP, APK, Audio, JSON, & lainnya.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isBusy,
+                    onClick = onPickSafFolder
+                ) {
+                    Text("Pilih Folder Backup (SAF)")
+                }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isBusy,
+                    onClick = onPickSafFiles
+                ) {
+                    Text("Pilih File Apa Saja (SAF)")
+                }
+            }
+            if (hasSafSources) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Sumber SAF: ${settings.safFolderUris.size} folder · ${settings.safFileUris.size} file",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    TextButton(enabled = !isBusy, onClick = onClearSafSources) {
+                        Text("Bersihkan daftar SAF")
+                    }
                 }
             }
             if (hasFailed) {
@@ -885,8 +949,10 @@ private fun UploadItemRow(item: UploadQueueEntity) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            val extSuffix = item.fileExtension.takeIf { it.isNotBlank() }?.let { " (.$it)" }.orEmpty()
+            val sourceLabel = if (item.sourceType == "SAF") "SAF" else "MediaStore"
             Text(
-                text = "${item.mediaKind} · $statusLabel · ${formatBytes(item.sizeBytes)}",
+                text = "${item.mediaKind}$extSuffix · $sourceLabel · $statusLabel · ${formatBytes(item.sizeBytes)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -38,5 +38,8 @@ data class UploadQueueEntity(
     val nextRetryAtMillis: Long = 0L,
     val lastAttemptAtMillis: Long = 0L,
     val createdAtMillis: Long,
-    val updatedAtMillis: Long
+    val updatedAtMillis: Long,
+    val fileExtension: String = "",
+    val sourceType: String = "MEDIA_STORE",
+    val lastModifiedSeconds: Long = 0L
 )
