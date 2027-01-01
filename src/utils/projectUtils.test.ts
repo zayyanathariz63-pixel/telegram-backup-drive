@@ -297,6 +297,7 @@ test('Recovery Center invariants are enforced without breaking existing migratio
 
   const manager = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/recovery/RecoveryCenterManager.kt');
   assert.ok(manager.includes('preparePreview('));
+  assert.ok(manager.includes('preparePreviewFromText('));
   assert.ok(manager.includes('confirmRecovery('));
   assert.ok(manager.includes('database.withTransaction'));
   assert.ok(manager.includes('markRecoveredUploadedIfSafe('));
@@ -310,6 +311,8 @@ test('Recovery Center invariants are enforced without breaking existing migratio
   assert.ok(mainActivity.includes('telegram-backup-$stamp.zip'));
   assert.ok(mainActivity.includes('Download File Cadangan'));
   assert.ok(mainActivity.includes('Impor Daftar Media JSON'));
+  assert.ok(mainActivity.includes('Tempel JSON Langsung'));
+  assert.ok(mainActivity.includes('Pratinjau JSON'));
   assert.ok(mainActivity.includes('Konfirmasi Pemulihan'));
   assert.ok(mainActivity.includes('Batalkan'));
   assert.ok(mainActivity.includes('Preview Pemulihan'));

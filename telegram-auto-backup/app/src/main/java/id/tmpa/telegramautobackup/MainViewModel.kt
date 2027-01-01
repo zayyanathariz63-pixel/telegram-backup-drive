@@ -166,6 +166,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun prepareRecoveryFromPastedJson(rawJson: String) {
+        if (rawJson.isBlank()) {
+            _recoveryPreview.value = null
+            _actionMessage.value = "Tempel teks JSON terlebih dahulu sebelum membuat pratinjau."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBusy.value = true
+            _actionMessage.value = null
+            try {
+                val preview = app.recoveryCenterManager.preparePreviewFromText(
+                    rawJson = rawJson,
+                    sourceDisplayName = "JSON yang ditempel"
+                )
+                _recoveryPreview.value = preview
+                _actionMessage.value =
+                    "Preview pemulihan dari teks JSON siap (belum ada perubahan database). Periksa ringkasan lalu pilih Konfirmasi Pemulihan atau Batalkan."
+            } catch (t: Throwable) {
+                _recoveryPreview.value = null
+                _actionMessage.value = "Gagal memvalidasi teks JSON: ${t.message ?: "format tidak valid"}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
     fun confirmRecoveryPreview() {
         val preview = _recoveryPreview.value ?: return
         viewModelScope.launch(Dispatchers.IO) {

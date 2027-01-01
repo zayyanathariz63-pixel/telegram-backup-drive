@@ -244,6 +244,7 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
                 onImportJsonClick = {
                     importRecoveryJsonLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
                 },
+                onPasteJsonPreviewClick = viewModel::prepareRecoveryFromPastedJson,
                 onConfirmRecoveryClick = viewModel::confirmRecoveryPreview,
                 onCancelRecoveryClick = viewModel::cancelRecoveryPreview
             )
@@ -884,11 +885,14 @@ private fun DataMigrationSettingsCard(
     onExportClick: () -> Unit,
     onRestoreClick: () -> Unit,
     onImportJsonClick: () -> Unit,
+    onPasteJsonPreviewClick: (String) -> Unit,
     onConfirmRecoveryClick: () -> Unit,
     onCancelRecoveryClick: () -> Unit
 ) {
     val dateFormat = remember { SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault()) }
     val unfinished = counts.pending + counts.uploading + counts.failed
+    var showPasteJsonBox by rememberSaveable { mutableStateOf(false) }
+    var pastedJsonText by rememberSaveable { mutableStateOf("") }
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -966,6 +970,44 @@ private fun DataMigrationSettingsCard(
                     onClick = onImportJsonClick
                 ) {
                     Text("Impor Daftar Media JSON")
+                }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isBusy,
+                    onClick = { showPasteJsonBox = !showPasteJsonBox }
+                ) {
+                    Text(if (showPasteJsonBox) "Tutup Kolom Tempel JSON" else "Tempel JSON Langsung")
+                }
+                if (showPasteJsonBox) {
+                    OutlinedTextField(
+                        value = pastedJsonText,
+                        onValueChange = { pastedJsonText = it },
+                        label = { Text("Tempel isi JSON daftar media") },
+                        placeholder = {
+                            Text("{\n  \"version\": 1,\n  \"files\": [\n    { \"file_name\": \"IMG_001.jpg\", \"file_size\": 2456789 }\n  ]\n}")
+                        },
+                        minLines = 5,
+                        maxLines = 10,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            modifier = Modifier.weight(1f),
+                            enabled = !isBusy && pastedJsonText.isNotBlank(),
+                            onClick = { onPasteJsonPreviewClick(pastedJsonText) }
+                        ) {
+                            Text("Pratinjau JSON")
+                        }
+                        OutlinedButton(
+                            enabled = !isBusy && pastedJsonText.isNotEmpty(),
+                            onClick = { pastedJsonText = "" }
+                        ) {
+                            Text("Bersihkan")
+                        }
+                    }
                 }
                 OutlinedButton(
                     modifier = Modifier.fillMaxWidth(),

@@ -52,9 +52,22 @@ class RecoveryCenterManager(
         if (!MediaPermissionHelper.hasAnyMediaAccess(context)) {
             throw IllegalStateException("Izinkan akses Gallery terlebih dahulu agar Recovery Center dapat memindai media lokal.")
         }
-
         val jsonText = readTextWithLimit(sourceUri)
-        val parsed = when (val validation = RecoveryJsonParser.parse(jsonText)) {
+        return preparePreviewFromText(jsonText, sourceDisplayName)
+    }
+
+    suspend fun preparePreviewFromText(
+        rawJson: String,
+        sourceDisplayName: String = "JSON yang ditempel"
+    ): RecoveryPreviewState {
+        if (!MediaPermissionHelper.hasAnyMediaAccess(context)) {
+            throw IllegalStateException("Izinkan akses Gallery terlebih dahulu agar Recovery Center dapat memindai media lokal.")
+        }
+        if (rawJson.toByteArray(Charsets.UTF_8).size.toLong() > MAX_JSON_FILE_BYTES) {
+            throw IllegalArgumentException("Ukuran teks JSON melebihi batas aman (32 MB).")
+        }
+
+        val parsed = when (val validation = RecoveryJsonParser.parse(rawJson)) {
             is RecoveryJsonValidation.Valid -> validation.parsed
             is RecoveryJsonValidation.Invalid -> throw IllegalArgumentException(validation.reason)
         }
