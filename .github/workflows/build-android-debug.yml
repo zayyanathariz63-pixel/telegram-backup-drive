@@ -21,6 +21,8 @@ env:
   TARGET_ABI: "arm64-v8a"
   EXPECTED_APPLICATION_ID: "id.tmpa.telegramautobackup"
   EXPECTED_VERSION_CODE: "4"
+  EXPECTED_VERSION_NAME: "0.2.2"
+  EXPECTED_SIGNER_SHA256: "efac9f9853ed725e77ee989c2c200c45218376b3ffb7bbac54baa1e0f26a2452"
 
 jobs:
   build-apk:
@@ -272,6 +274,7 @@ jobs:
       - name: Strictly verify APK identity, signature & persistent certificate match
         working-directory: telegram-auto-backup
         run: |
+          set -euo pipefail
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/35.0.0"
           INFO_FILE="apk-signing-info.txt"
@@ -280,9 +283,46 @@ jobs:
           BADGING="$("${BUILD_TOOLS}/aapt2" dump badging "$APK_PATH" | head -n 5)"
           APKSIGNER_OUT="$("${BUILD_TOOLS}/apksigner" verify --print-certs -v "$APK_PATH")"
 
-          ACTUAL_APP_ID="$(printf '%s\n' "$BADGING" | sed -n "s/.*name='\([^']*\)'.*/\1/p" | head -n 1)"
-          ACTUAL_VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
-          ACTUAL_SHA256="$(printf '%s\n' "$APKSIGNER_OUT" | awk -F'SHA-256 digest:[[:space:]]*' '/SHA-256 digest:/ {print tolower($2); exit}')"
+          PACKAGE_LINE=""
+          while IFS= read -r line; do
+            if [[ "$line" == package:* ]]; then
+              PACKAGE_LINE="$line"
+              break
+            fi
+          done <<< "$BADGING"
+
+          if [ -z "$PACKAGE_LINE" ]; then
+            echo "::error::Baris 'package:' tidak ditemukan pada output aapt2 dump badging."
+            printf '%s\n' "$BADGING"
+            exit 1
+          fi
+
+          re_name="(^|[[:space:]])name='([^']+)'"
+          re_vcode="(^|[[:space:]])versionCode='([^']+)'"
+          re_vname="(^|[[:space:]])versionName='([^']+)'"
+          re_sha="SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+)"
+
+          ACTUAL_APP_ID=""
+          ACTUAL_VERSION_CODE=""
+          ACTUAL_VERSION_NAME=""
+          ACTUAL_SHA256=""
+
+          if [[ "$PACKAGE_LINE" =~ $re_name ]]; then
+            ACTUAL_APP_ID="${BASH_REMATCH[2]}"
+          fi
+          if [[ "$PACKAGE_LINE" =~ $re_vcode ]]; then
+            ACTUAL_VERSION_CODE="${BASH_REMATCH[2]}"
+          fi
+          if [[ "$PACKAGE_LINE" =~ $re_vname ]]; then
+            ACTUAL_VERSION_NAME="${BASH_REMATCH[2]}"
+          fi
+
+          while IFS= read -r line; do
+            if [[ "$line" =~ $re_sha ]]; then
+              ACTUAL_SHA256="$(printf '%s' "${BASH_REMATCH[1]}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+              break
+            fi
+          done <<< "$APKSIGNER_OUT"
 
           {
             echo "=== Package Identity (aapt2 dump badging) ==="
@@ -294,7 +334,9 @@ jobs:
             echo "=== Automated Verification ==="
             echo "application_id=$ACTUAL_APP_ID"
             echo "version_code=$ACTUAL_VERSION_CODE"
+            echo "version_name=$ACTUAL_VERSION_NAME"
             echo "expected_cert_sha256=$EXPECTED_CERT_SHA256"
+            echo "pinned_cert_sha256=$EXPECTED_SIGNER_SHA256"
             echo "actual_cert_sha256=$ACTUAL_SHA256"
             echo "persistent_keystore_used=${{ steps.signing.outputs.using_persistent }}"
           } > "$INFO_FILE"
@@ -302,19 +344,28 @@ jobs:
           cat "$INFO_FILE"
 
           if [ "$ACTUAL_APP_ID" != "$EXPECTED_APPLICATION_ID" ]; then
-            echo "::error::Application ID mismatch: expected $EXPECTED_APPLICATION_ID, got $ACTUAL_APP_ID"
+            echo "::error::Application ID mismatch: expected $EXPECTED_APPLICATION_ID, got ${ACTUAL_APP_ID:-<empty>}"
             exit 1
           fi
           if [ "$ACTUAL_VERSION_CODE" != "$EXPECTED_VERSION_CODE" ]; then
-            echo "::error::versionCode mismatch: expected $EXPECTED_VERSION_CODE, got $ACTUAL_VERSION_CODE"
+            echo "::error::versionCode mismatch: expected $EXPECTED_VERSION_CODE, got ${ACTUAL_VERSION_CODE:-<empty>}"
+            exit 1
+          fi
+          if [ "$ACTUAL_VERSION_NAME" != "$EXPECTED_VERSION_NAME" ]; then
+            echo "::error::versionName mismatch: expected $EXPECTED_VERSION_NAME, got ${ACTUAL_VERSION_NAME:-<empty>}"
             exit 1
           fi
           if [ "${{ steps.signing.outputs.using_persistent }}" != "true" ]; then
-            echo "::error::persistent_keystore_used bukan true!"
+            echo "::error::persistent_keystore_used bukan true: expected true, got ${{ steps.signing.outputs.using_persistent }}"
             exit 1
           fi
           if [ "$ACTUAL_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
-            echo "::error::SHA-256 signing certificate APK ($ACTUAL_SHA256) tidak cocok dengan persistent keystore ($EXPECTED_CERT_SHA256)!"
+            echo "::error::SHA-256 signing certificate APK tidak cocok dengan persistent keystore: expected $EXPECTED_CERT_SHA256, got ${ACTUAL_SHA256:-<empty>}"
+            exit 1
+          fi
+          EXPECTED_SIGNER_NORMALIZED="$(printf '%s' "$EXPECTED_SIGNER_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SIGNER_NORMALIZED" ]; then
+            echo "::error::SHA-256 signing certificate APK tidak cocok dengan fingerprint yang diharapkan: expected $EXPECTED_SIGNER_NORMALIZED, got ${ACTUAL_SHA256:-<empty>}"
             exit 1
           fi
           echo "Verification passed: persistent certificate & package identity matched."
