@@ -326,10 +326,13 @@ class TdClientManager(
         onProgress: (uploadedBytes: Long) -> Unit
     ): MediaUploadResult {
         val account = ensureAccountAndSavedMessages()
-        val content = TdApi.InputMessageDocument().apply {
+        val inputDocument = TdApi.InputDocument().apply {
             document = TdApi.InputFileLocal(localPath)
             thumbnail = null
             disableContentTypeDetection = true
+        }
+        val content = TdApi.InputMessageDocument().apply {
+            document = inputDocument
             this.caption = TdApi.FormattedText(caption, emptyArray())
         }
         return sendMediaMessage(

@@ -435,6 +435,7 @@ test('Universal File Backup invariants cover MediaStore Files, SAF, TDLib Docume
 
   const tdClient = byPath('app/src/main/java/id/tmpa/telegramautobackup/tdlib/TdClientManager.kt');
   assert.ok(tdClient.includes('fun uploadDocumentToSavedMessages('));
+  assert.ok(tdClient.includes('TdApi.InputDocument()'));
   assert.ok(tdClient.includes('TdApi.InputMessageDocument()'));
   assert.ok(tdClient.includes('disableContentTypeDetection = true'));
   assert.ok(tdClient.includes('is TdApi.MessageDocument ->'));
