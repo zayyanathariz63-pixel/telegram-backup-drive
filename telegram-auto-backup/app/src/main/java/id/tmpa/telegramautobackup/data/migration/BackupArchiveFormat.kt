@@ -57,7 +57,11 @@ enum class RestoreMergeAction {
 object BackupArchiveFormat {
 
     const val FORMAT_VERSION = 1
-    const val EXPECTED_PACKAGE = "id.tmpa.telegramautobackup"
+    const val EXPECTED_PACKAGE = "id.tmpa.telegramautobackup.migration"
+    val ALLOWED_PACKAGES = setOf(
+        "id.tmpa.telegramautobackup.migration",
+        "id.tmpa.telegramautobackup"
+    )
 
     const val MANIFEST_ENTRY = "manifest.json"
     const val DATABASE_ENTRY = "database/telegram_backup.db"
@@ -172,7 +176,7 @@ object BackupArchiveFormat {
 
         val appPackage = extractString(json, "appPackage")
             ?: return BackupValidationResult.Invalid("Manifest tidak memiliki appPackage.")
-        if (appPackage != EXPECTED_PACKAGE) {
+        if (appPackage !in ALLOWED_PACKAGES) {
             return BackupValidationResult.Invalid("Paket backup tidak cocok ($appPackage).")
         }
 

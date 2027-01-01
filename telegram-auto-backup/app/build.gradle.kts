@@ -63,7 +63,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "id.tmpa.telegramautobackup"
+        applicationId = "id.tmpa.telegramautobackup.migration"
         minSdk = 26
         targetSdk = 35
         versionCode = 4

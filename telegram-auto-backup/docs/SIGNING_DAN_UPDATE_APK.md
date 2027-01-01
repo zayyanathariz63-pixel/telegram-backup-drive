@@ -11,7 +11,8 @@ Hasil pemeriksaan repository `zayyanathariz63-pixel/telegram-backup-drive`:
 - Android menolak menimpa APK lama jika SHA-256 sertifikat penandatangan berbeda, meskipun `applicationId` sama.
 
 Identitas dan versi saat ini:
-- `applicationId` / `namespace`: `id.tmpa.telegramautobackup`
+- `applicationId`: `id.tmpa.telegramautobackup.migration`
+- `namespace`: `id.tmpa.telegramautobackup`
 - `versionCode`: `4`
 - `versionName`: `0.2.2`
 
@@ -26,7 +27,7 @@ Mulai `versionCode = 4`, **`app/build.gradle.kts` dan GitHub Actions melarang fa
   1. **Fail fast** sebelum install Android SDK/build TDLib jika ada secret yang belum lengkap.
   2. Mendekode keystore ke `${RUNNER_TEMP}/persistent-signing.jks` (`chmod 600`) dan memvalidasi keystore + mengekstrak expected SHA-256 via `keytool`.
   3. Memverifikasi APK hasil build dengan `aapt2 dump badging` dan `apksigner verify --print-certs -v`.
-  4. Memastikan `application_id=id.tmpa.telegramautobackup`, `version_code=4`, `persistent_keystore_used=true`, dan `actual_cert_sha256 == expected_cert_sha256`.
+  4. Memastikan `application_id=id.tmpa.telegramautobackup.migration`, `version_code=4`, `persistent_keystore_used=true`, dan `actual_cert_sha256 == expected_cert_sha256`.
   5. Menyimpan laporan non-rahasia `apk-signing-info.txt` bersama artifact APK.
   6. Menghapus keystore sementara pada langkah `if: always()`.
 
@@ -90,6 +91,6 @@ apksigner verify --print-certs lama.apk
 apksigner verify --print-certs baru.apk
 ```
 Update langsung tanpa uninstall hanya berhasil bila:
-1. `applicationId` identik (`id.tmpa.telegramautobackup`)
+1. `applicationId` identik (`id.tmpa.telegramautobackup.migration`)
 2. SHA-256 certificate identik
 3. `versionCode` APK baru ≥ APK yang terpasang

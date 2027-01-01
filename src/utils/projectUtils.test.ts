@@ -97,7 +97,7 @@ test('parseGradleSummary extracts real Android Gradle + KSP values', () => {
   const summary = parseGradleSummary(PROJECT_FILES);
   assert.equal(summary.rootProjectName, 'TelegramAutoBackup');
   assert.equal(summary.namespace, 'id.tmpa.telegramautobackup');
-  assert.equal(summary.applicationId, 'id.tmpa.telegramautobackup');
+  assert.equal(summary.applicationId, 'id.tmpa.telegramautobackup.migration');
   assert.equal(summary.compileSdk, '35');
   assert.equal(summary.minSdk, '26');
   assert.equal(summary.targetSdk, '35');
@@ -268,7 +268,7 @@ test('Data Migration and strict persistent signing invariants are enforced', () 
 
   const workflowDisk = fs.readFileSync(path.resolve('.github/workflows/build-android-debug.yml'), 'utf8');
   assert.ok(workflowDisk.includes('EXPECTED_VERSION_CODE: "4"'));
-  assert.ok(workflowDisk.includes('EXPECTED_APPLICATION_ID: "id.tmpa.telegramautobackup"'));
+  assert.ok(workflowDisk.includes('EXPECTED_APPLICATION_ID: "id.tmpa.telegramautobackup.migration"'));
   assert.ok(workflowDisk.includes('ANDROID_SIGNING_KEYSTORE_BASE64'));
   assert.ok(workflowDisk.includes('apksigner'));
   assert.ok(workflowDisk.includes('ACTUAL_SHA256'));
