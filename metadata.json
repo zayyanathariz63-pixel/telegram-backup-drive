@@ -1,0 +1,6 @@
+{
+  "name": "Telegram Auto Backup — Explorer",
+  "description": "Struktur proyek Android telegram-auto-backup lengkap dengan penjelajah file, penyorotan sintaks, ringkasan konfigurasi Gradle/Manifest, pratinjau Compose, dan unduhan ZIP.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
