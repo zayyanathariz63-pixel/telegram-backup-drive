@@ -1,3 +1,4 @@
+import java.io.File
 import java.util.Properties
 
 plugins {
@@ -26,6 +27,37 @@ val telegramApiHashEscaped: String = telegramApiHashRaw
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 
+val signingStorePath: String = readLocalOrEnv("ANDROID_KEYSTORE_PATH")
+val signingStorePassword: String = readLocalOrEnv("ANDROID_KEYSTORE_PASSWORD")
+val signingKeyAlias: String = readLocalOrEnv("ANDROID_KEY_ALIAS")
+val signingKeyPassword: String = readLocalOrEnv("ANDROID_KEY_PASSWORD")
+val persistentStoreFile: File? = signingStorePath
+    .takeIf { it.isNotEmpty() }
+    ?.let { path -> File(path).let { if (it.isAbsolute) it else rootProject.file(path) } }
+val missingSigningVars: List<String> = buildList {
+    if (signingStorePath.isEmpty()) add("ANDROID_KEYSTORE_PATH")
+    else if (persistentStoreFile?.isFile != true) add("ANDROID_KEYSTORE_PATH (file tidak ditemukan)")
+    if (signingStorePassword.isEmpty()) add("ANDROID_KEYSTORE_PASSWORD")
+    if (signingKeyAlias.isEmpty()) add("ANDROID_KEY_ALIAS")
+    if (signingKeyPassword.isEmpty()) add("ANDROID_KEY_PASSWORD")
+}
+val hasPersistentSigning: Boolean = missingSigningVars.isEmpty()
+
+val isPackagingTaskRequested: Boolean = gradle.startParameter.taskNames.any { task ->
+    val lower = task.lowercase()
+    lower.contains("assemble") ||
+        lower.contains("bundle") ||
+        lower.contains("install") ||
+        lower.contains("package")
+}
+if (isPackagingTaskRequested && !hasPersistentSigning) {
+    throw GradleException(
+        "Build APK dihentikan: persistent signing wajib dikonfigurasi agar update tidak bentrok " +
+            "(INSTALL_FAILED_UPDATE_INCOMPATIBLE). Tidak diizinkan fallback diam-diam ke debug.keystore bawaan. " +
+            "Variabel yang belum lengkap/valid: ${missingSigningVars.joinToString(", ")}."
+    )
+}
+
 android {
     namespace = "id.tmpa.telegramautobackup"
     compileSdk = 35
@@ -34,20 +66,35 @@ android {
         applicationId = "id.tmpa.telegramautobackup"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 4
+        versionName = "0.2.2"
 
         buildConfigField("int", "TELEGRAM_API_ID", telegramApiId.toString())
         buildConfigField("String", "TELEGRAM_API_HASH", "\"$telegramApiHashEscaped\"")
+        buildConfigField("boolean", "PERSISTENT_SIGNING_CONFIGURED", hasPersistentSigning.toString())
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    signingConfigs {
+        if (hasPersistentSigning) {
+            create("persistent") {
+                storeFile = persistentStoreFile
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasPersistentSigning) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -55,6 +102,9 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            if (hasPersistentSigning) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
         }
     }
 

@@ -1,6 +1,12 @@
-# Salin file ini menjadi local.properties (jangan pernah commit local.properties).
-# Dapatkan API ID dan API Hash pribadi Anda dari https://my.telegram.org
-# Jangan bagikan atau mengirim nilai ini melalui chat atau GitHub.
-sdk.dir=/path/to/Android/Sdk
+# Salin file ini menjadi local.properties (sudah di-ignore oleh Git).
+# JANGAN pernah commit local.properties, keystore, password, atau API Hash.
+
+# Kredensial Telegram dari https://my.telegram.org (opsional jika diisi via UI perangkat)
 TELEGRAM_API_ID=
 TELEGRAM_API_HASH=
+
+# Persistent signing keystore WAJIB untuk semua build APK (debug & release)
+ANDROID_KEYSTORE_PATH=
+ANDROID_KEYSTORE_PASSWORD=
+ANDROID_KEY_ALIAS=
+ANDROID_KEY_PASSWORD=

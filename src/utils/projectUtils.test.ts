@@ -101,8 +101,8 @@ test('parseGradleSummary extracts real Android Gradle + KSP values', () => {
   assert.equal(summary.compileSdk, '35');
   assert.equal(summary.minSdk, '26');
   assert.equal(summary.targetSdk, '35');
-  assert.equal(summary.versionCode, '2');
-  assert.equal(summary.versionName, '0.2.0');
+  assert.equal(summary.versionCode, '4');
+  assert.equal(summary.versionName, '0.2.2');
   assert.equal(summary.composeEnabled, true);
   assert.ok(summary.plugins.some((p) => p.id === 'com.google.devtools.ksp'));
   assert.ok(
@@ -230,4 +230,53 @@ test('Smart Backup Engine invariants are enforced across Kotlin sources', () => 
 
   assert.ok(byPath('app/src/test/java/id/tmpa/telegramautobackup/SmartBackupPolicyTest.kt').includes('parsesFloodWaitFromTelegramAndRespectsBuffer'));
 });
+
+test('Data Migration and strict persistent signing invariants are enforced', () => {
+  const byPath = (rel: string) => {
+    const file = PROJECT_FILES.find((f) => f.path === rel);
+    assert.ok(file, `Missing file: ${rel}`);
+    return file.content;
+  };
+
+  const archiveFormat = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/migration/BackupArchiveFormat.kt');
+  assert.ok(archiveFormat.includes('sha256Hex('));
+  assert.ok(archiveFormat.includes('isSafeEntryPath('));
+  assert.ok(archiveFormat.includes('decideMergeAction('));
+  assert.ok(archiveFormat.includes('tdlibSessionIncluded'));
+
+  const backupManager = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/migration/AppBackupManager.kt');
+  assert.ok(backupManager.includes('VACUUM INTO'));
+  assert.ok(backupManager.includes('withTransaction'));
+  assert.ok(backupManager.includes('promoteToUploadedByDedupKey'));
+  assert.ok(backupManager.includes('readAndVerifyArchive'));
+  assert.ok(backupManager.includes('entry.isDirectory'));
+  assert.ok(backupManager.includes('entries.containsKey(name)'));
+
+  const mainActivity = byPath('app/src/main/java/id/tmpa/telegramautobackup/MainActivity.kt');
+  assert.ok(mainActivity.includes('ActivityResultContracts.CreateDocument("application/zip")'));
+  assert.ok(mainActivity.includes('ActivityResultContracts.OpenDocument()'));
+  assert.ok(mainActivity.includes('DataMigrationSettingsCard'));
+  assert.ok(mainActivity.includes('BuildConfig.PERSISTENT_SIGNING_CONFIGURED'));
+
+  const appGradle = byPath('app/build.gradle.kts');
+  assert.ok(appGradle.includes('throw GradleException('));
+  assert.ok(appGradle.includes('PERSISTENT_SIGNING_CONFIGURED'));
+  assert.ok(appGradle.includes('ANDROID_KEYSTORE_PATH'));
+  assert.ok(appGradle.includes('ANDROID_KEYSTORE_PASSWORD'));
+  assert.ok(appGradle.includes('ANDROID_KEY_ALIAS'));
+  assert.ok(appGradle.includes('ANDROID_KEY_PASSWORD'));
+
+  const workflowDisk = fs.readFileSync(path.resolve('.github/workflows/build-android-debug.yml'), 'utf8');
+  assert.ok(workflowDisk.includes('EXPECTED_VERSION_CODE: "4"'));
+  assert.ok(workflowDisk.includes('EXPECTED_APPLICATION_ID: "id.tmpa.telegramautobackup"'));
+  assert.ok(workflowDisk.includes('ANDROID_SIGNING_KEYSTORE_BASE64'));
+  assert.ok(workflowDisk.includes('apksigner'));
+  assert.ok(workflowDisk.includes('ACTUAL_SHA256'));
+  assert.ok(workflowDisk.includes('EXPECTED_CERT_SHA256'));
+  assert.ok(workflowDisk.includes('persistent_keystore_used'));
+  assert.ok(workflowDisk.includes('set -euo pipefail'));
+
+  assert.ok(byPath('app/src/test/java/id/tmpa/telegramautobackup/BackupArchiveFormatTest.kt').includes('decideMergeAction_neverDowngradesUploadedAndPromotesLocalWhenIncomingUploaded'));
+});
+
 

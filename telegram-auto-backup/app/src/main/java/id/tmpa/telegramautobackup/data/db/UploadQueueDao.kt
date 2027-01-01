@@ -299,4 +299,33 @@ interface UploadQueueDao {
         """
     )
     suspend fun resetAllFailed(nowMillis: Long): Int
+
+    @Query("SELECT * FROM upload_queue ORDER BY dateAddedSeconds ASC, id ASC")
+    suspend fun getAllForExport(): List<UploadQueueEntity>
+
+    @Query("SELECT * FROM upload_queue WHERE dedupKey = :dedupKey LIMIT 1")
+    suspend fun getByDedupKey(dedupKey: String): UploadQueueEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSingleIgnoring(item: UploadQueueEntity): Long
+
+    @Query(
+        """
+        UPDATE upload_queue
+        SET status = 'UPLOADED',
+            tdRemoteMessageId = COALESCE(:remoteMessageId, tdRemoteMessageId),
+            uploadedBytes = sizeBytes,
+            errorCategory = NULL,
+            lastError = NULL,
+            nextRetryAtMillis = 0,
+            updatedAtMillis = :nowMillis
+        WHERE dedupKey = :dedupKey
+          AND status != 'UPLOADED'
+        """
+    )
+    suspend fun promoteToUploadedByDedupKey(
+        dedupKey: String,
+        remoteMessageId: Long?,
+        nowMillis: Long
+    ): Int
 }

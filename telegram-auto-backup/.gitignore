@@ -13,6 +13,7 @@
 # Signing keystores (never commit)
 *.jks
 *.keystore
+*.p12
 
 # Local TDLib build artifacts & generated JNI/Java outputs
 # Both native libtdjni.so and org.drinkless.tdlib bindings are built from
@@ -21,3 +22,4 @@
 app/src/main/jniLibs/
 app/src/main/java/org/drinkless/tdlib/
 tdlib-build-manifest.txt
+apk-signing-info.txt

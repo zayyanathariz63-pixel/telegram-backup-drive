@@ -1,10 +1,12 @@
 package id.tmpa.telegramautobackup
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import id.tmpa.telegramautobackup.data.db.QueueCounts
 import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
+import id.tmpa.telegramautobackup.data.migration.RestoreBackupResult
 import id.tmpa.telegramautobackup.data.settings.BackupNetworkMode
 import id.tmpa.telegramautobackup.data.settings.BackupSettings
 import id.tmpa.telegramautobackup.domain.SmartBackupPolicy
@@ -53,8 +55,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
+    private val _estimatedBackupBytes = MutableStateFlow(0L)
+    val estimatedBackupBytes: StateFlow<Long> = _estimatedBackupBytes.asStateFlow()
+
+    private val _lastRestoreReport = MutableStateFlow<RestoreBackupResult?>(null)
+    val lastRestoreReport: StateFlow<RestoreBackupResult?> = _lastRestoreReport.asStateFlow()
+
     init {
         tdManager.startIfReady()
+        refreshEstimatedBackupSize()
         viewModelScope.launch {
             val current = settingsRepo.current()
             BackupScheduler.syncAllSchedules(app, current.networkMode, current.isPaused)
@@ -63,10 +72,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppResumed() {
         refreshPermissions()
+        refreshEstimatedBackupSize()
         app.networkMonitor.current()
         if (MediaPermissionHelper.hasAnyMediaAccess(app)) {
             app.galleryContentObserver.registerIfPermitted()
             BackupScheduler.enqueueOfflineScan(app)
+        }
+    }
+
+    fun refreshEstimatedBackupSize() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _estimatedBackupBytes.value = runCatching {
+                app.appBackupManager.estimateBackupSizeBytes()
+            }.getOrDefault(0L)
+        }
+    }
+
+    fun exportBackupData(destinationUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBusy.value = true
+            _actionMessage.value = null
+            try {
+                val result = app.appBackupManager.exportBackup(destinationUri)
+                refreshEstimatedBackupSize()
+                _actionMessage.value =
+                    "Backup berhasil diekspor & terverifikasi (SHA-256). " +
+                        "Total: ${result.manifest.counts.total} media " +
+                        "(UPLOADED: ${result.manifest.counts.uploaded}, " +
+                        "PENDING: ${result.manifest.counts.pending}, " +
+                        "FAILED: ${result.manifest.counts.failed}). " +
+                        "Session TDLib & kunci Keystore tidak diekspor demi keamanan."
+            } catch (t: Throwable) {
+                _actionMessage.value = "Export backup gagal: ${t.message ?: "kesalahan tidak diketahui"}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun restoreBackupData(sourceUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBusy.value = true
+            _actionMessage.value = null
+            try {
+                val result = app.appBackupManager.restoreBackup(sourceUri)
+                _lastRestoreReport.value = result
+                refreshEstimatedBackupSize()
+                val current = settingsRepo.current()
+                BackupScheduler.syncAllSchedules(app, current.networkMode, current.isPaused)
+                if (!current.isPaused && result.pendingAfterRestore + result.failedAfterRestore > 0) {
+                    BackupScheduler.enqueueImmediateUpload(app, current.networkMode)
+                }
+                _actionMessage.value =
+                    "Restore selesai (schema sumber v${result.sourceSchemaVersion}): " +
+                        "UPLOADED=${result.uploadedAfterRestore}, " +
+                        "PENDING=${result.pendingAfterRestore}, " +
+                        "FAILED=${result.failedAfterRestore}, " +
+                        "SKIPPED=${result.skippedAfterRestore}. " +
+                        "Silakan login ulang ke Telegram jika session lama tidak tersedia."
+            } catch (t: Throwable) {
+                _actionMessage.value = "Restore backup gagal (antrean lama tetap aman): ${t.message ?: "file tidak valid"}"
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 

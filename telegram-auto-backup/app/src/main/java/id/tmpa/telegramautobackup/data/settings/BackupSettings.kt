@@ -24,7 +24,12 @@ data class BackupSettings(
     val lastScanAtMillis: Long = 0L,
     val lastScanFoundCount: Int = 0,
     val lastScanNewCount: Int = 0,
-    val floodWaitUntilMillis: Long = 0L
+    val floodWaitUntilMillis: Long = 0L,
+    val lastBackupAtMillis: Long = 0L,
+    val lastBackupVerificationStatus: String = "",
+    val lastBackupSizeBytes: Long = 0L,
+    val lastBackupUploadedCount: Int = 0,
+    val lastBackupUnfinishedCount: Int = 0
 )
 
 private val Context.backupSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -43,7 +48,12 @@ class BackupSettingsRepository(private val context: Context) {
             lastScanAtMillis = prefs[KEY_LAST_SCAN_AT] ?: 0L,
             lastScanFoundCount = prefs[KEY_LAST_SCAN_COUNT] ?: 0,
             lastScanNewCount = prefs[KEY_LAST_SCAN_NEW_COUNT] ?: 0,
-            floodWaitUntilMillis = prefs[KEY_FLOOD_WAIT_UNTIL] ?: 0L
+            floodWaitUntilMillis = prefs[KEY_FLOOD_WAIT_UNTIL] ?: 0L,
+            lastBackupAtMillis = prefs[KEY_LAST_BACKUP_AT] ?: 0L,
+            lastBackupVerificationStatus = prefs[KEY_LAST_BACKUP_STATUS].orEmpty(),
+            lastBackupSizeBytes = prefs[KEY_LAST_BACKUP_SIZE] ?: 0L,
+            lastBackupUploadedCount = prefs[KEY_LAST_BACKUP_UPLOADED] ?: 0,
+            lastBackupUnfinishedCount = prefs[KEY_LAST_BACKUP_UNFINISHED] ?: 0
         )
     }
 
@@ -81,6 +91,46 @@ class BackupSettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun recordBackupExport(
+        timestampMillis: Long,
+        verificationStatus: String,
+        sizeBytes: Long,
+        uploadedCount: Int,
+        unfinishedCount: Int
+    ) {
+        context.backupSettingsDataStore.edit { prefs ->
+            prefs[KEY_LAST_BACKUP_AT] = timestampMillis
+            prefs[KEY_LAST_BACKUP_STATUS] = verificationStatus
+            prefs[KEY_LAST_BACKUP_SIZE] = sizeBytes.coerceAtLeast(0L)
+            prefs[KEY_LAST_BACKUP_UPLOADED] = uploadedCount.coerceAtLeast(0)
+            prefs[KEY_LAST_BACKUP_UNFINISHED] = unfinishedCount.coerceAtLeast(0)
+        }
+    }
+
+    suspend fun recordBackupVerificationStatus(status: String) {
+        context.backupSettingsDataStore.edit { prefs ->
+            prefs[KEY_LAST_BACKUP_STATUS] = status
+        }
+    }
+
+    suspend fun restoreSafePreferences(
+        networkMode: BackupNetworkMode,
+        isPaused: Boolean,
+        lastScanAtMillis: Long,
+        lastScanFoundCount: Int,
+        lastScanNewCount: Int,
+        floodWaitUntilMillis: Long
+    ) {
+        context.backupSettingsDataStore.edit { prefs ->
+            prefs[KEY_NETWORK_MODE] = networkMode.name
+            prefs[KEY_PAUSED] = isPaused
+            prefs[KEY_LAST_SCAN_AT] = lastScanAtMillis.coerceAtLeast(0L)
+            prefs[KEY_LAST_SCAN_COUNT] = lastScanFoundCount.coerceAtLeast(0)
+            prefs[KEY_LAST_SCAN_NEW_COUNT] = lastScanNewCount.coerceAtLeast(0)
+            prefs[KEY_FLOOD_WAIT_UNTIL] = floodWaitUntilMillis.coerceAtLeast(0L)
+        }
+    }
+
     companion object {
         private val KEY_NETWORK_MODE = stringPreferencesKey("network_mode")
         private val KEY_PAUSED = booleanPreferencesKey("is_paused")
@@ -88,5 +138,10 @@ class BackupSettingsRepository(private val context: Context) {
         private val KEY_LAST_SCAN_COUNT = intPreferencesKey("last_scan_found_count")
         private val KEY_LAST_SCAN_NEW_COUNT = intPreferencesKey("last_scan_new_count")
         private val KEY_FLOOD_WAIT_UNTIL = longPreferencesKey("flood_wait_until_millis")
+        private val KEY_LAST_BACKUP_AT = longPreferencesKey("last_backup_at_millis")
+        private val KEY_LAST_BACKUP_STATUS = stringPreferencesKey("last_backup_verification_status")
+        private val KEY_LAST_BACKUP_SIZE = longPreferencesKey("last_backup_size_bytes")
+        private val KEY_LAST_BACKUP_UPLOADED = intPreferencesKey("last_backup_uploaded_count")
+        private val KEY_LAST_BACKUP_UNFINISHED = intPreferencesKey("last_backup_unfinished_count")
     }
 }

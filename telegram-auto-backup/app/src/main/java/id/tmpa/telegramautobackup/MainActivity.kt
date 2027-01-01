@@ -90,6 +90,24 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
     val mediaAccess by viewModel.mediaAccessStatus.collectAsStateWithLifecycle()
     val actionMessage by viewModel.actionMessage.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val estimatedBackupBytes by viewModel.estimatedBackupBytes.collectAsStateWithLifecycle()
+    val lastRestoreReport by viewModel.lastRestoreReport.collectAsStateWithLifecycle()
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportBackupData(uri)
+        }
+    }
+
+    val restoreBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.restoreBackupData(uri)
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -193,6 +211,24 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
                 counts = queueCounts,
                 settings = settings,
                 networkAvailability = networkAvailability
+            )
+        }
+
+        item {
+            val defaultName = remember {
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                "telegram-auto-backup-$stamp.zip"
+            }
+            DataMigrationSettingsCard(
+                settings = settings,
+                counts = queueCounts,
+                estimatedBackupBytes = estimatedBackupBytes,
+                lastRestoreReport = lastRestoreReport,
+                isBusy = isBusy,
+                onExportClick = { exportBackupLauncher.launch(defaultName) },
+                onRestoreClick = {
+                    restoreBackupLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+                }
             )
         }
 
@@ -812,6 +848,120 @@ private fun BackgroundLimitationCard() {
             )
             Text(
                 text = "Android Doze dan penghemat baterai vendor (termasuk Xiaomi HyperOS) dapat menunda atau menghentikan pekerjaan latar belakang. Backup instan tidak selalu dijamin; untuk hasil lebih stabil, atur mode baterai aplikasi ke Tanpa Pembatasan dan aktifkan Autostart bila tersedia.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun DataMigrationSettingsCard(
+    settings: BackupSettings,
+    counts: QueueCounts,
+    estimatedBackupBytes: Long,
+    lastRestoreReport: id.tmpa.telegramautobackup.data.migration.RestoreBackupResult?,
+    isBusy: Boolean,
+    onExportClick: () -> Unit,
+    onRestoreClick: () -> Unit
+) {
+    val dateFormat = remember { SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault()) }
+    val unfinished = counts.pending + counts.uploading + counts.failed
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Settings · Migrasi & Backup Data",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = "Estimasi ukuran backup: ${formatBytes(estimatedBackupBytes)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            val lastBackupText = if (settings.lastBackupAtMillis > 0L) {
+                "Backup terakhir: ${dateFormat.format(Date(settings.lastBackupAtMillis))} (${formatBytes(settings.lastBackupSizeBytes)})"
+            } else {
+                "Backup terakhir: belum pernah dibuat"
+            }
+            Text(
+                text = lastBackupText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            val verifyLabel = when (settings.lastBackupVerificationStatus) {
+                "VERIFIED" -> "Status verifikasi backup: TERVERIFIKASI (SHA-256 cocok)"
+                "FAILED" -> "Status verifikasi backup: GAGAL — ulangi export"
+                else -> "Status verifikasi backup: belum ada backup"
+            }
+            Text(
+                text = verifyLabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = when (settings.lastBackupVerificationStatus) {
+                    "VERIFIED" -> MaterialTheme.colorScheme.primary
+                    "FAILED" -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+            Text(
+                text = "Media sudah di-backup: ${counts.uploaded} · Antrean belum selesai: $unfinished",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = if (BuildConfig.PERSISTENT_SIGNING_CONFIGURED) {
+                    "Status signing APK: persistent keystore aktif"
+                } else {
+                    "Status signing APK: belum terkonfigurasi"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isBusy,
+                    onClick = onExportClick
+                ) {
+                    Text("Export Backup Data")
+                }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isBusy,
+                    onClick = onRestoreClick
+                ) {
+                    Text("Restore Backup Data")
+                }
+            }
+
+            if (lastRestoreReport != null) {
+                HorizontalDivider()
+                Text(
+                    text = "Laporan Restore (schema v${lastRestoreReport.sourceSchemaVersion}): " +
+                        "UPLOADED=${lastRestoreReport.uploadedAfterRestore}, " +
+                        "PENDING=${lastRestoreReport.pendingAfterRestore}, " +
+                        "FAILED=${lastRestoreReport.failedAfterRestore}, " +
+                        "baru=${lastRestoreReport.insertedNew}, " +
+                        "dipromosikan=${lastRestoreReport.promotedToUploaded}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            HorizontalDivider()
+            Text(
+                text = "Peringatan sebelum uninstall/migrasi: selalu Export Backup Data dan pastikan status TERVERIFIKASI terlebih dahulu. " +
+                    "Uninstall menghapus database lokal, kunci Keystore, dan sesi TDLib (perlu login ulang Telegram), " +
+                    "sementara foto/video asli di Gallery dan media yang sudah terkirim ke Saved Messages tetap aman. " +
+                    "Password, API Hash, token, dan kunci Keystore tidak pernah disertakan dalam file backup.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
