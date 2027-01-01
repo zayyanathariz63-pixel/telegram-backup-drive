@@ -18,7 +18,8 @@ data class BackupRecordCounts(
     val uploading: Int,
     val uploaded: Int,
     val failed: Int,
-    val skipped: Int
+    val skipped: Int,
+    val retry: Int = 0
 )
 
 data class SafeBackupSettingsPayload(
@@ -96,6 +97,7 @@ object BackupArchiveFormat {
     fun normalizeRestoredStatus(rawStatus: String): String {
         return when (rawStatus) {
             "UPLOADED" -> "UPLOADED"
+            "RETRY" -> "RETRY"
             "FAILED" -> "FAILED"
             "SKIPPED" -> "SKIPPED"
             "UPLOADING" -> "PENDING"
@@ -146,6 +148,7 @@ object BackupArchiveFormat {
             append("    \"pending\": ").append(manifest.counts.pending).append(",\n")
             append("    \"uploading\": ").append(manifest.counts.uploading).append(",\n")
             append("    \"uploaded\": ").append(manifest.counts.uploaded).append(",\n")
+            append("    \"retry\": ").append(manifest.counts.retry).append(",\n")
             append("    \"failed\": ").append(manifest.counts.failed).append(",\n")
             append("    \"skipped\": ").append(manifest.counts.skipped).append("\n")
             append("  },\n")
@@ -203,7 +206,8 @@ object BackupArchiveFormat {
             uploading = (extractLong(json, "uploading") ?: 0L).toInt().coerceAtLeast(0),
             uploaded = (extractLong(json, "uploaded") ?: 0L).toInt().coerceAtLeast(0),
             failed = (extractLong(json, "failed") ?: 0L).toInt().coerceAtLeast(0),
-            skipped = (extractLong(json, "skipped") ?: 0L).toInt().coerceAtLeast(0)
+            skipped = (extractLong(json, "skipped") ?: 0L).toInt().coerceAtLeast(0),
+            retry = (extractLong(json, "retry") ?: 0L).toInt().coerceAtLeast(0)
         )
 
         val files = parseFileEntries(json)

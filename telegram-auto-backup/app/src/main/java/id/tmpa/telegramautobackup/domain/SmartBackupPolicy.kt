@@ -18,6 +18,7 @@ data class RetryDecision(
 
 object SmartBackupPolicy {
 
+    const val MAX_PARALLEL_UPLOADS = 2
     const val MAX_RETRIES = 6
     const val BASE_BACKOFF_MILLIS = 30_000L
     const val MAX_BACKOFF_MILLIS = 6L * 60L * 60L * 1000L
@@ -175,9 +176,42 @@ object SmartBackupPolicy {
     }
 
     /**
+     * Menentukan status kegagalan per-file:
+     * - RETRY jika masih di bawah batas percobaan ulang (maxRetries).
+     * - FAILED jika percobaan ulang sudah habis.
+     */
+    fun resolveFailureStatus(
+        currentRetryCount: Int,
+        maxRetries: Int = MAX_RETRIES
+    ): String {
+        val nextRetryCount = currentRetryCount + 1
+        return if (nextRetryCount < maxRetries) "RETRY" else "FAILED"
+    }
+
+    /**
+     * Mengurutkan daftar media dari ukuran byte paling besar ke paling kecil.
+     * File dengan ukuran tidak diketahui (<= 0 byte) ditempatkan secara aman di bagian akhir
+     * agar tidak salah diasumsikan sebagai 0 byte di antara file berukuran valid.
+     */
+    fun <T> sortByLargestByteSizeFirst(
+        items: List<T>,
+        sizeBytesOf: (T) -> Long,
+        tieBreakerOf: (T) -> Long
+    ): List<T> {
+        return items.sortedWith(
+            compareBy<T>(
+                { if (sizeBytesOf(it) > 0L) 0 else 1 },
+                { -sizeBytesOf(it) },
+                { tieBreakerOf(it) }
+            )
+        )
+    }
+
+    /**
      * Memilih kandidat berikutnya secara deterministik:
-     * 1) PENDING selalu menang atas FAILED.
-     * 2) Jika tidak ada PENDING, pilih FAILED yang retryCount < maxRetries dan waktunya sudah tiba.
+     * 1) PENDING selalu menang atas RETRY/FAILED, diurutkan dari sizeBytes terbesar → terkecil.
+     * 2) Jika tidak ada PENDING, pilih RETRY/FAILED yang retryCount < maxRetries dan waktunya tiba,
+     *    tetap diurutkan dari sizeBytes terbesar → terkecil.
      */
     fun <T> pickNextCandidate(
         pendingItems: List<T>,
@@ -187,17 +221,87 @@ object SmartBackupPolicy {
         nextRetryAtOf: (T) -> Long,
         excludedIds: Set<Long>,
         maxRetries: Int,
-        nowMillis: Long
+        nowMillis: Long,
+        sizeBytesOf: ((T) -> Long)? = null
     ): T? {
-        val nextPending = pendingItems.firstOrNull { idOf(it) !in excludedIds }
-        if (nextPending != null) return nextPending
-
-        return failedItems
-            .filter {
-                idOf(it) !in excludedIds &&
-                    retryCountOf(it) < maxRetries &&
-                    nextRetryAtOf(it) <= nowMillis
+        val eligiblePending = pendingItems.filter { idOf(it) !in excludedIds }
+        if (eligiblePending.isNotEmpty()) {
+            return if (sizeBytesOf != null) {
+                sortByLargestByteSizeFirst(eligiblePending, sizeBytesOf, idOf).firstOrNull()
+            } else {
+                eligiblePending.firstOrNull()
             }
-            .minByOrNull { nextRetryAtOf(it) }
+        }
+
+        val eligibleRetries = failedItems.filter {
+            idOf(it) !in excludedIds &&
+                retryCountOf(it) < maxRetries &&
+                nextRetryAtOf(it) <= nowMillis
+        }
+        if (eligibleRetries.isEmpty()) return null
+
+        return if (sizeBytesOf != null) {
+            sortByLargestByteSizeFirst(eligibleRetries, sizeBytesOf, nextRetryAtOf).firstOrNull()
+        } else {
+            eligibleRetries.minByOrNull { nextRetryAtOf(it) }
+        }
     }
+
+    /**
+     * Mengambil hingga [limit] kandidat terbesar sekaligus untuk slot paralel.
+     */
+    fun <T> pickTopCandidates(
+        pendingItems: List<T>,
+        failedItems: List<T>,
+        idOf: (T) -> Long,
+        sizeBytesOf: (T) -> Long,
+        retryCountOf: (T) -> Int,
+        nextRetryAtOf: (T) -> Long,
+        excludedIds: Set<Long>,
+        limit: Int = MAX_PARALLEL_UPLOADS,
+        maxRetries: Int = MAX_RETRIES,
+        nowMillis: Long
+    ): List<T> {
+        if (limit <= 0) return emptyList()
+        val chosen = mutableListOf<T>()
+        val tempExcluded = excludedIds.toMutableSet()
+        while (chosen.size < limit) {
+            val next = pickNextCandidate(
+                pendingItems = pendingItems,
+                failedItems = failedItems,
+                idOf = idOf,
+                retryCountOf = retryCountOf,
+                nextRetryAtOf = nextRetryAtOf,
+                excludedIds = tempExcluded,
+                maxRetries = maxRetries,
+                nowMillis = nowMillis,
+                sizeBytesOf = sizeBytesOf
+            ) ?: break
+            chosen.add(next)
+            tempExcluded.add(idOf(next))
+        }
+        return chosen
+    }
+}
+
+/**
+ * Snapshot progres satu slot upload aktif untuk Foreground Service dan UI Compose.
+ */
+data class ActiveUploadProgress(
+    val id: Long,
+    val displayName: String,
+    val sizeBytes: Long,
+    val uploadedBytes: Long,
+    val mediaKind: String,
+    val startedAtMillis: Long
+) {
+    val hasKnownSize: Boolean
+        get() = sizeBytes > 0L
+
+    val progressPercent: Int
+        get() = if (sizeBytes > 0L) {
+            ((uploadedBytes * 100L) / sizeBytes).toInt().coerceIn(0, 100)
+        } else {
+            0
+        }
 }

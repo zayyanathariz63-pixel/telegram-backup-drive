@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
@@ -61,6 +63,7 @@ class TdClientManager(
     private var rawAuthState: TdApi.AuthorizationState? = null
 
     private val initializing = AtomicBoolean(false)
+    private val accountMutex = Mutex()
 
     private data class PendingMessageUpload(
         val deferred: CompletableDeferred<TdApi.Message>,
@@ -217,27 +220,30 @@ class TdClientManager(
 
     suspend fun ensureAccountAndSavedMessages(): TelegramAccountInfo {
         _accountInfo.value?.let { return it }
-        if (!isAuthorizedReady()) {
-            throw IllegalStateException("TDLib belum mencapai AuthorizationStateReady.")
-        }
-        val me = sendRequest(TdApi.GetMe())
-        val savedChat = sendRequest(TdApi.CreatePrivateChat(me.id, true))
-        val fullName = listOf(me.firstName, me.lastName)
-            .filter { !it.isNullOrBlank() }
-            .joinToString(" ")
-            .ifBlank { "Akun Telegram" }
-        val username = me.usernames?.editableUsername?.takeIf { it.isNotBlank() }
+        return accountMutex.withLock {
+            _accountInfo.value?.let { return@withLock it }
+            if (!isAuthorizedReady()) {
+                throw IllegalStateException("TDLib belum mencapai AuthorizationStateReady.")
+            }
+            val me = sendRequest(TdApi.GetMe())
+            val savedChat = sendRequest(TdApi.CreatePrivateChat(me.id, true))
+            val fullName = listOf(me.firstName, me.lastName)
+                .filter { !it.isNullOrBlank() }
+                .joinToString(" ")
+                .ifBlank { "Akun Telegram" }
+            val username = me.usernames?.editableUsername?.takeIf { it.isNotBlank() }
 
-        val info = TelegramAccountInfo(
-            userId = me.id,
-            displayName = fullName,
-            username = username,
-            phoneNumber = me.phoneNumber.orEmpty(),
-            savedMessagesChatId = savedChat.id
-        )
-        _accountInfo.value = info
-        _authState.value = TdAuthState.Ready(info)
-        return info
+            val info = TelegramAccountInfo(
+                userId = me.id,
+                displayName = fullName,
+                username = username,
+                phoneNumber = me.phoneNumber.orEmpty(),
+                savedMessagesChatId = savedChat.id
+            )
+            _accountInfo.value = info
+            _authState.value = TdAuthState.Ready(info)
+            info
+        }
     }
 
     suspend fun uploadPhotoToSavedMessages(
@@ -349,12 +355,15 @@ class TdClientManager(
         }
 
         return awaitMessageCompletion(
+            chatId = accountChatIdOrNull(chatId),
             localMessageId = localMessageId,
             tdFileId = tdFileId,
             timeoutMs = UPLOAD_TIMEOUT_MS,
             onProgress = onProgress
         )
     }
+
+    private fun accountChatIdOrNull(chatId: Long): Long? = chatId.takeIf { it != 0L }
 
     /**
      * Memeriksa status pesan TDLib secara resmi sebelum mengirim ulang,
@@ -410,7 +419,9 @@ class TdClientManager(
         onProgress: (uploadedBytes: Long) -> Unit,
         timeoutMs: Long = PENDING_RECHECK_TIMEOUT_MS
     ): MediaUploadResult {
+        val chatId = _accountInfo.value?.savedMessagesChatId
         return awaitMessageCompletion(
+            chatId = chatId,
             localMessageId = localMessageId,
             tdFileId = tdFileId,
             timeoutMs = timeoutMs,
@@ -419,15 +430,46 @@ class TdClientManager(
     }
 
     private suspend fun awaitMessageCompletion(
+        chatId: Long?,
         localMessageId: Long,
         tdFileId: Int?,
         timeoutMs: Long,
         onProgress: (uploadedBytes: Long) -> Unit
     ): MediaUploadResult {
         val deferred = CompletableDeferred<TdApi.Message>()
-        pendingByMessageId[localMessageId] = PendingMessageUpload(deferred, onProgress)
+        val pending = PendingMessageUpload(deferred, onProgress)
+        pendingByMessageId[localMessageId] = pending
         if (tdFileId != null) {
             fileIdToMessageId[tdFileId] = localMessageId
+        }
+
+        // Tutup race window antara kembalinya SendMessage dan registrasi listener di map
+        // apabila TDLib sudah menyelesaikan/menggagalkan pesan pada thread callback lain.
+        if (chatId != null && !deferred.isCompleted) {
+            scope.launch {
+                if (deferred.isCompleted) return@launch
+                val snapshot = runCatching {
+                    sendRequest(TdApi.GetMessageLocally(chatId, localMessageId))
+                }.getOrNull() ?: return@launch
+
+                when (val state = snapshot.sendingState) {
+                    null -> {
+                        pendingByMessageId.remove(localMessageId, pending)
+                        deferred.complete(snapshot)
+                    }
+                    is TdApi.MessageSendingStateFailed -> {
+                        pendingByMessageId.remove(localMessageId, pending)
+                        deferred.completeExceptionally(
+                            TdException(
+                                code = state.error.code,
+                                message = state.error.message,
+                                retryAfterSeconds = state.retryAfter
+                            )
+                        )
+                    }
+                    else -> Unit
+                }
+            }
         }
 
         return try {
@@ -446,9 +488,9 @@ class TdClientManager(
                 message = tce.message ?: "Batas waktu menunggu konfirmasi upload TDLib tercapai."
             )
         } finally {
-            pendingByMessageId.remove(localMessageId)
+            pendingByMessageId.remove(localMessageId, pending)
             if (tdFileId != null) {
-                fileIdToMessageId.remove(tdFileId)
+                fileIdToMessageId.remove(tdFileId, localMessageId)
             }
         }
     }

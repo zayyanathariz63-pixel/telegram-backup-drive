@@ -35,7 +35,8 @@ data class RestoreBackupResult(
     val failedAfterRestore: Int,
     val skippedAfterRestore: Int,
     val settingsRestored: Boolean,
-    val requiresTelegramRelogin: Boolean = true
+    val requiresTelegramRelogin: Boolean = true,
+    val retryAfterRestore: Int = 0
 )
 
 /**
@@ -80,7 +81,8 @@ class AppBackupManager(
                 uploading = allRows.count { it.status == "UPLOADING" },
                 uploaded = allRows.count { it.status == "UPLOADED" },
                 failed = allRows.count { it.status == "FAILED" },
-                skipped = allRows.count { it.status == "SKIPPED" }
+                skipped = allRows.count { it.status == "SKIPPED" },
+                retry = allRows.count { it.status == "RETRY" }
             )
 
             val settings = settingsRepository.current()
@@ -158,6 +160,7 @@ class AppBackupManager(
                 uploadedCount = verifiedManifest.counts.uploaded,
                 unfinishedCount = verifiedManifest.counts.pending +
                     verifiedManifest.counts.uploading +
+                    verifiedManifest.counts.retry +
                     verifiedManifest.counts.failed
             )
 
@@ -272,7 +275,8 @@ class AppBackupManager(
                 failedAfterRestore = afterRows.count { it.status == "FAILED" },
                 skippedAfterRestore = afterRows.count { it.status == "SKIPPED" },
                 settingsRestored = settingsRestored,
-                requiresTelegramRelogin = true
+                requiresTelegramRelogin = true,
+                retryAfterRestore = afterRows.count { it.status == "RETRY" }
             )
         } finally {
             workDir.deleteRecursively()

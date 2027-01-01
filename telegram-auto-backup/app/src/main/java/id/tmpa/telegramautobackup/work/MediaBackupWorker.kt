@@ -9,6 +9,8 @@ import id.tmpa.telegramautobackup.data.db.MediaKind
 import id.tmpa.telegramautobackup.data.db.UploadErrorCategory
 import id.tmpa.telegramautobackup.data.db.UploadQueueDao
 import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
+import id.tmpa.telegramautobackup.data.settings.BackupSettingsRepository
+import id.tmpa.telegramautobackup.domain.ActiveUploadProgress
 import id.tmpa.telegramautobackup.domain.SmartBackupPolicy
 import id.tmpa.telegramautobackup.tdlib.MediaUploadFileHelper
 import id.tmpa.telegramautobackup.tdlib.TdAuthState
@@ -17,27 +19,41 @@ import id.tmpa.telegramautobackup.tdlib.TdException
 import id.tmpa.telegramautobackup.tdlib.TdMessageCheckResult
 import id.tmpa.telegramautobackup.tdlib.TdTimeoutWithMessageException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.coroutines.coroutineContext
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Smart Upload Worker (WorkManager + Foreground Service dataSync).
+ * Smart Parallel Upload Worker (WorkManager + Foreground Service dataSync).
  *
- * Fitur keandalan:
- * - Tidak memblokir scanner offline (pemindaian dilakukan oleh MediaScanWorker tanpa constraint jaringan).
- * - Prioritas antrean ketat: PENDING terlebih dahulu, baru FAILED yang jadwal backoff-nya tiba.
- * - Satu file gagal tidak pernah menghentikan file lain dalam batch yang sama.
- * - Memeriksa status pesan TDLib (GetMessageLocally/GetMessage) sebelum kirim ulang agar tidak duplikat.
- * - Menghormati FLOOD_WAIT Telegram secara global dan memakai exponential backoff per file.
- * - Melanjutkan antrean besar (1.700+ media) lewat continuation worker terpisah, bukan sekadar Result.retry().
+ * Fitur keandalan & paralelisme:
+ * - Maksimal 2 upload aktif bersamaan (concurrency = 2).
+ * - Memprioritaskan file PENDING dengan ukuran byte (sizeBytes) terbesar → terkecil.
+ * - File dengan ukuran tidak diketahui (<= 0 byte) diletakkan setelah seluruh ukuran valid.
+ * - Klaim baris atomik di dalam transaksi Room sehingga dua slot tidak pernah mengklaim file sama.
+ * - Pengisian ulang slot instan: begitu satu slot selesai atau gagal, slot kosong langsung
+ *   mengambil file terbesar berikutnya tanpa menunggu slot lain selesai.
+ * - Status per-file independen (PENDING, UPLOADING, UPLOADED, RETRY, FAILED, SKIPPED);
+ *   kegagalan satu file tidak menghentikan file lain yang sedang berjalan.
+ * - Tidak pernah mengunggah ulang item UPLOADED maupun menghapus data antrean/sesi TDLib.
+ * - Memeriksa status pesan TDLib (GetMessageLocally/GetMessage) sebelum kirim ulang.
+ * - Menghormati FLOOD_WAIT global dan melanjutkan antrean besar melalui continuation worker.
  */
 class MediaBackupWorker(
     appContext: Context,
@@ -45,7 +61,7 @@ class MediaBackupWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        // Cegah dua worker upload berjalan bersamaan secara paralel.
+        // Cegah dua instance worker berjalan bersamaan.
         if (!uploadMutex.tryLock()) {
             return Result.success()
         }
@@ -53,6 +69,7 @@ class MediaBackupWorker(
         try {
             return executeUploadRun()
         } finally {
+            clearActiveUploads()
             uploadMutex.unlock()
         }
     }
@@ -97,8 +114,8 @@ class MediaBackupWorker(
         }
 
         setForegroundSafe(
-            title = "Telegram Auto Backup",
-            text = "Menyiapkan upload ke Saved Messages ($unfinishedBeforeRun tersisa)..."
+            title = "Telegram Auto Backup (0/$MAX_CONCURRENCY)",
+            text = "Menyiapkan upload prioritas terbesar ($unfinishedBeforeRun tersisa)..."
         )
 
         MediaUploadFileHelper.cleanupOldStagedFiles(applicationContext)
@@ -114,7 +131,6 @@ class MediaBackupWorker(
             return when (state) {
                 is TdAuthState.Error -> Result.success()
                 else -> {
-                    // Coba kembali secara terjadwal bila menunggu koneksi/inisialisasi TDLib (bukan menunggu login user).
                     if (state is TdAuthState.Initializing ||
                         state is TdAuthState.WaitingParameters ||
                         state is TdAuthState.Closing ||
@@ -132,292 +148,468 @@ class MediaBackupWorker(
         }
 
         val runStartedAt = System.currentTimeMillis()
-        val skippedThisPassIds = mutableSetOf<Long>()
-        var processedInBatch = 0
+        val skippedThisPassIds = ConcurrentHashMap.newKeySet<Long>()
+        val activeProgressMap = ConcurrentHashMap<Long, ActiveUploadProgress>()
+        val pausedForNetwork = AtomicBoolean(false)
+        val pausedForFloodWait = AtomicBoolean(false)
+        val pausedForPermission = AtomicBoolean(false)
+        val stopLaunchingNew = AtomicBoolean(false)
+        val lastNotificationAt = AtomicLong(0L)
+        val notificationMutex = Mutex()
+        val processedCount = AtomicInteger(0)
         var uploadedInBatch = 0
-        var pausedForNetwork = false
-        var pausedForFloodWait = false
-        var pausedForPermission = false
 
-        while (processedInBatch < MAX_ITEMS_PER_BATCH &&
-            System.currentTimeMillis() - runStartedAt < MAX_RUN_DURATION_MS
-        ) {
-            val liveSettings = settingsRepo.current()
-            if (isStopped || liveSettings.isPaused) {
-                break
-            }
-            if (!MediaPermissionHelper.hasAnyMediaAccess(applicationContext)) {
-                pausedForPermission = true
-                break
-            }
-            if (!app.networkMonitor.isAllowed(liveSettings.networkMode)) {
-                pausedForNetwork = true
-                break
-            }
+        suspend fun publishNotification(force: Boolean = false, remainingHint: Int? = null) {
+            val now = System.currentTimeMillis()
+            val prev = lastNotificationAt.get()
+            if (!force && now - prev < NOTIFICATION_THROTTLE_MS) return
+            if (!force && !lastNotificationAt.compareAndSet(prev, now)) return
+            if (force) lastNotificationAt.set(now)
 
-            val loopNow = System.currentTimeMillis()
-            val next = pickNextEligible(dao, skippedThisPassIds, loopNow) ?: break
-
-            processedInBatch++
-            val remainingEstimate = dao.countTotalUnfinished(SmartBackupPolicy.MAX_RETRIES)
-            dao.markUploading(next.id, loopNow)
-
-            setForegroundSafe(
-                title = "Mengunggah ke Saved Messages ($processedInBatch · $remainingEstimate tersisa)",
-                text = next.displayName,
-                progress = 0,
-                maxProgress = 100
-            )
-
-            // 1. Sebelum mengirim ulang item yang punya tdLocalMessageId, cek status pesan TDLib dulu!
-            if (next.tdLocalMessageId != null) {
-                val handled = try {
-                    handleExistingTdMessage(
-                        dao = dao,
-                        tdManager = tdManager,
-                        settingsRepo = settingsRepo,
-                        item = next,
-                        indexDisplay = processedInBatch,
-                        remainingEstimate = remainingEstimate
+            notificationMutex.withLock {
+                val snapshot = activeProgressMap.values
+                    .sortedWith(
+                        compareByDescending<ActiveUploadProgress> { it.hasKnownSize }
+                            .thenByDescending { it.sizeBytes }
+                            .thenBy { it.startedAtMillis }
                     )
-                } catch (ce: CancellationException) {
-                    withContext(NonCancellable) {
-                        dao.resetStuckUploading(System.currentTimeMillis())
-                    }
-                    throw ce
-                }
-                when (handled) {
-                    ExistingMessageAction.COMPLETED_UPLOADED -> {
-                        uploadedInBatch++
-                        continue
-                    }
-                    ExistingMessageAction.SKIP_THIS_PASS -> {
-                        skippedThisPassIds.add(next.id)
-                        continue
-                    }
-                    ExistingMessageAction.PAUSE_FLOOD_WAIT -> {
-                        pausedForFloodWait = true
-                        break
-                    }
-                    ExistingMessageAction.PAUSE_NETWORK -> {
-                        pausedForNetwork = true
-                        break
-                    }
-                    ExistingMessageAction.PROCEED_FRESH_SEND -> {
-                        // tdLocalMessageId sudah dibersihkan; lanjut unggah baru.
-                    }
-                }
-            }
+                _activeUploads.value = snapshot
 
-            var stagedFile: File? = null
-            try {
-                val isVideo = next.mediaKind == MediaKind.VIDEO.name
-                val staged = MediaUploadFileHelper.stageForUpload(
-                    context = applicationContext,
-                    uriString = next.contentUri,
-                    displayName = next.displayName,
-                    mimeType = next.mimeType,
-                    isVideo = isVideo,
-                    knownWidth = next.width,
-                    knownHeight = next.height,
-                    knownDurationMillis = next.durationMillis
-                )
-                stagedFile = staged.file
+                val remaining = remainingHint ?: runCatching {
+                    dao.countTotalUnfinished(SmartBackupPolicy.MAX_RETRIES)
+                }.getOrDefault(snapshot.size)
 
-                val workerScope = CoroutineScope(coroutineContext)
-                val onQueued: (Long, Int?) -> Unit = { localMsgId, fileId ->
-                    workerScope.launch {
-                        dao.linkTdMessage(next.id, localMsgId, fileId, System.currentTimeMillis())
-                    }
+                if (snapshot.isEmpty()) {
+                    setForegroundSafe(
+                        title = "Telegram Auto Backup (0/$MAX_CONCURRENCY)",
+                        text = if (remaining > 0) {
+                            "Menyiapkan file berikutnya ($remaining tersisa)..."
+                        } else {
+                            "Menyelesaikan batch upload..."
+                        },
+                        progress = null
+                    )
+                    return@withLock
                 }
 
-                val lastNotifiedPct = AtomicInteger(-1)
-                val onProgress: (Long) -> Unit = { uploadedBytes ->
-                    val pct = if (next.sizeBytes > 0L) {
-                        ((uploadedBytes * 100L) / next.sizeBytes).toInt().coerceIn(0, 100)
+                val summaryText = snapshot.joinToString(" · ") { slot ->
+                    if (slot.hasKnownSize) {
+                        "${slot.displayName} (${slot.progressPercent}%)"
                     } else {
-                        0
-                    }
-                    val prev = lastNotifiedPct.get()
-                    if ((pct - prev >= 5 || pct == 100) && lastNotifiedPct.compareAndSet(prev, pct)) {
-                        workerScope.launch {
-                            dao.updateUploadedBytes(next.id, uploadedBytes, System.currentTimeMillis())
-                            setForegroundSafe(
-                                title = "Mengunggah ke Saved Messages ($processedInBatch · $remainingEstimate tersisa)",
-                                text = "${next.displayName} ($pct%)",
-                                progress = pct,
-                                maxProgress = 100
-                            )
-                        }
+                        slot.displayName
                     }
                 }
-
-                val result = if (isVideo) {
-                    tdManager.uploadVideoToSavedMessages(
-                        localPath = staged.file.absolutePath,
-                        caption = next.displayName,
-                        durationSeconds = staged.durationSeconds,
-                        width = staged.width,
-                        height = staged.height,
-                        onMessageQueued = onQueued,
-                        onProgress = onProgress
-                    )
+                val knownSlots = snapshot.filter { it.hasKnownSize }
+                val avgProgress = if (knownSlots.isNotEmpty()) {
+                    knownSlots.sumOf { it.progressPercent } / knownSlots.size
                 } else {
-                    tdManager.uploadPhotoToSavedMessages(
-                        localPath = staged.file.absolutePath,
-                        caption = next.displayName,
-                        width = staged.width,
-                        height = staged.height,
-                        onMessageQueued = onQueued,
-                        onProgress = onProgress
-                    )
+                    null
                 }
-
-                dao.markUploaded(next.id, result.remoteMessageId, System.currentTimeMillis())
-                uploadedInBatch++
-            } catch (ce: CancellationException) {
-                withContext(NonCancellable) {
-                    dao.resetStuckUploading(System.currentTimeMillis())
-                }
-                throw ce
-            } catch (timeoutErr: TdTimeoutWithMessageException) {
-                // Jangan langsung dianggap gagal tanpa verifikasi; simpan link pesan untuk dicek ulang.
-                val now = System.currentTimeMillis()
-                dao.linkTdMessage(next.id, timeoutErr.localMessageId, timeoutErr.tdFileId, now)
-                val decision = SmartBackupPolicy.classifyUploadFailure(
-                    message = timeoutErr.message,
-                    isTimeout = true,
-                    currentRetryCount = next.retryCount
+                setForegroundSafe(
+                    title = "Mengunggah ${snapshot.size}/$MAX_CONCURRENCY · $remaining tersisa",
+                    text = summaryText,
+                    progress = avgProgress,
+                    maxProgress = 100
                 )
-                dao.markFailedWithBackoff(
-                    id = next.id,
-                    errorCategory = decision.category.name,
-                    errorMessage = decision.displayMessage,
-                    nextRetryAtMillis = now + decision.delayMillis,
-                    nowMillis = now
-                )
-                skippedThisPassIds.add(next.id)
-            } catch (fnf: FileNotFoundException) {
-                val now = System.currentTimeMillis()
-                val decision = SmartBackupPolicy.classifyUploadFailure(
-                    message = fnf.message,
-                    isFileMissing = true,
-                    currentRetryCount = next.retryCount
-                )
-                dao.markSkipped(next.id, decision.category.name, decision.displayMessage, now)
-            } catch (se: SecurityException) {
-                val now = System.currentTimeMillis()
-                val decision = SmartBackupPolicy.classifyUploadFailure(
-                    message = se.message,
-                    isPermissionRevoked = true,
-                    currentRetryCount = next.retryCount
-                )
-                dao.deferToPending(next.id, decision.category.name, decision.displayMessage, now)
-                pausedForPermission = true
-                break
-            } catch (tdErr: TdException) {
-                val now = System.currentTimeMillis()
-                val offlineNow = !app.networkMonitor.isAllowed(liveSettings.networkMode)
-                val decision = SmartBackupPolicy.classifyUploadFailure(
-                    errorCode = tdErr.code,
-                    message = tdErr.message,
-                    retryAfterSeconds = tdErr.retryAfterSeconds,
-                    isDeviceOfflineOrDisallowed = offlineNow,
-                    currentRetryCount = next.retryCount
-                )
-                when {
-                    decision.category == UploadErrorCategory.FLOOD_WAIT -> {
-                        val until = now + decision.delayMillis
-                        settingsRepo.setFloodWaitUntil(until)
-                        dao.markFailedWithBackoff(
-                            id = next.id,
-                            errorCategory = decision.category.name,
-                            errorMessage = decision.displayMessage,
-                            nextRetryAtMillis = until,
-                            nowMillis = now
-                        )
-                        pausedForFloodWait = true
-                        break
-                    }
-                    decision.shouldDeferWithoutRetryPenalty -> {
-                        dao.deferToPending(next.id, decision.category.name, decision.displayMessage, now)
-                        if (decision.shouldPauseQueue) {
-                            pausedForNetwork = true
-                            break
-                        }
-                        skippedThisPassIds.add(next.id)
-                    }
-                    else -> {
-                        // Kesalahan TDLib non-flood pada satu file: tandai FAILED lalu lanjut file berikutnya!
-                        dao.clearTdMessageLink(next.id, now)
-                        dao.markFailedWithBackoff(
-                            id = next.id,
-                            errorCategory = decision.category.name,
-                            errorMessage = decision.displayMessage,
-                            nextRetryAtMillis = now + decision.delayMillis,
-                            nowMillis = now
-                        )
-                        skippedThisPassIds.add(next.id)
-                    }
-                }
-            } catch (t: Throwable) {
-                val now = System.currentTimeMillis()
-                val offlineNow = !app.networkMonitor.isAllowed(liveSettings.networkMode)
-                val decision = SmartBackupPolicy.classifyUploadFailure(
-                    message = t.message,
-                    isDeviceOfflineOrDisallowed = offlineNow,
-                    currentRetryCount = next.retryCount
-                )
-                if (decision.shouldDeferWithoutRetryPenalty) {
-                    dao.deferToPending(next.id, decision.category.name, decision.displayMessage, now)
-                    if (decision.shouldPauseQueue) {
-                        pausedForNetwork = true
-                        break
-                    }
-                } else {
-                    dao.markFailedWithBackoff(
-                        id = next.id,
-                        errorCategory = decision.category.name,
-                        errorMessage = decision.displayMessage,
-                        nextRetryAtMillis = now + decision.delayMillis,
-                        nowMillis = now
-                    )
-                }
-                skippedThisPassIds.add(next.id)
-            } finally {
-                MediaUploadFileHelper.cleanup(stagedFile)
             }
         }
 
-        // Jadwalkan continuation / delayed retry secara eksplisit berdasarkan kondisi Room terkini.
+        supervisorScope {
+            val outcomes = Channel<SlotOutcome>(capacity = Channel.UNLIMITED)
+            val activeJobs = mutableMapOf<Long, Job>()
+
+            try {
+                while (true) {
+                    // 1. Isi slot yang kosong (maksimal 2 aktif bersamaan) selama kondisi masih memungkinkan.
+                    while (!stopLaunchingNew.get() &&
+                        activeJobs.size < MAX_CONCURRENCY &&
+                        processedCount.get() < MAX_ITEMS_PER_BATCH &&
+                        System.currentTimeMillis() - runStartedAt < MAX_RUN_DURATION_MS
+                    ) {
+                        val liveSettings = settingsRepo.current()
+                        if (isStopped || liveSettings.isPaused) {
+                            stopLaunchingNew.set(true)
+                            break
+                        }
+                        if (!MediaPermissionHelper.hasAnyMediaAccess(applicationContext)) {
+                            pausedForPermission.set(true)
+                            stopLaunchingNew.set(true)
+                            break
+                        }
+                        if (!app.networkMonitor.isAllowed(liveSettings.networkMode)) {
+                            pausedForNetwork.set(true)
+                            stopLaunchingNew.set(true)
+                            break
+                        }
+
+                        val excludedIds = HashSet<Long>(skippedThisPassIds.size + activeJobs.size).apply {
+                            addAll(skippedThisPassIds)
+                            addAll(activeJobs.keys)
+                        }
+                        val claimNow = System.currentTimeMillis()
+                        val claimed = dao.claimNextEligibleForUpload(
+                            excludedIds = excludedIds,
+                            maxRetries = SmartBackupPolicy.MAX_RETRIES,
+                            nowMillis = claimNow
+                        ) ?: break
+
+                        processedCount.incrementAndGet()
+                        activeProgressMap[claimed.id] = ActiveUploadProgress(
+                            id = claimed.id,
+                            displayName = claimed.displayName,
+                            sizeBytes = claimed.sizeBytes,
+                            uploadedBytes = 0L,
+                            mediaKind = claimed.mediaKind,
+                            startedAtMillis = claimNow
+                        )
+                        publishNotification(force = true)
+
+                        val job = launch {
+                            val outcome = executeSingleSlot(
+                                app = app,
+                                dao = dao,
+                                tdManager = tdManager,
+                                settingsRepo = settingsRepo,
+                                item = claimed,
+                                onProgressUpdate = { uploadedBytes ->
+                                    val safeBytes = uploadedBytes.coerceAtLeast(0L)
+                                    activeProgressMap.computeIfPresent(claimed.id) { _, existing ->
+                                        existing.copy(uploadedBytes = safeBytes)
+                                    }
+                                    _activeUploads.value = activeProgressMap.values
+                                        .sortedWith(
+                                            compareByDescending<ActiveUploadProgress> { it.hasKnownSize }
+                                                .thenByDescending { it.sizeBytes }
+                                                .thenBy { it.startedAtMillis }
+                                        )
+                                    dao.updateUploadedBytes(
+                                        claimed.id,
+                                        safeBytes,
+                                        System.currentTimeMillis()
+                                    )
+                                    publishNotification(force = false)
+                                }
+                            )
+                            outcomes.send(outcome)
+                        }
+                        activeJobs[claimed.id] = job
+                    }
+
+                    // 2. Jika tidak ada job aktif tersisa, selesai.
+                    if (activeJobs.isEmpty()) {
+                        break
+                    }
+
+                    // 3. Tunggu SATU slot saja yang selesai agar slot kosong langsung diisi file terbesar berikutnya.
+                    val outcome = outcomes.receive()
+                    activeJobs.remove(outcome.itemId)
+                    activeProgressMap.remove(outcome.itemId)
+
+                    when (outcome.kind) {
+                        SlotOutcomeKind.UPLOADED -> uploadedInBatch++
+                        SlotOutcomeKind.SKIPPED_PERMANENT -> Unit
+                        SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS -> {
+                            skippedThisPassIds.add(outcome.itemId)
+                        }
+                        SlotOutcomeKind.PAUSE_NETWORK -> {
+                            skippedThisPassIds.add(outcome.itemId)
+                            pausedForNetwork.set(true)
+                            stopLaunchingNew.set(true)
+                        }
+                        SlotOutcomeKind.PAUSE_FLOOD_WAIT -> {
+                            skippedThisPassIds.add(outcome.itemId)
+                            pausedForFloodWait.set(true)
+                            stopLaunchingNew.set(true)
+                        }
+                        SlotOutcomeKind.PAUSE_PERMISSION -> {
+                            skippedThisPassIds.add(outcome.itemId)
+                            pausedForPermission.set(true)
+                            stopLaunchingNew.set(true)
+                        }
+                        SlotOutcomeKind.CANCELLED -> {
+                            skippedThisPassIds.add(outcome.itemId)
+                            stopLaunchingNew.set(true)
+                        }
+                    }
+
+                    publishNotification(force = true)
+                }
+            } finally {
+                activeProgressMap.clear()
+                clearActiveUploads()
+                outcomes.close()
+            }
+        }
+
         scheduleNextWorkIfNeeded(
             app = app,
             dao = dao,
-            pausedForNetwork = pausedForNetwork,
-            pausedForFloodWait = pausedForFloodWait,
-            pausedForPermission = pausedForPermission
+            pausedForNetwork = pausedForNetwork.get(),
+            pausedForFloodWait = pausedForFloodWait.get(),
+            pausedForPermission = pausedForPermission.get()
         )
 
         return Result.success()
     }
 
-    private enum class ExistingMessageAction {
-        COMPLETED_UPLOADED,
-        SKIP_THIS_PASS,
-        PAUSE_FLOOD_WAIT,
+    private enum class SlotOutcomeKind {
+        UPLOADED,
+        SKIPPED_PERMANENT,
+        RETRY_OR_FAILED_THIS_PASS,
         PAUSE_NETWORK,
-        PROCEED_FRESH_SEND
+        PAUSE_FLOOD_WAIT,
+        PAUSE_PERMISSION,
+        CANCELLED
     }
 
+    private data class SlotOutcome(
+        val itemId: Long,
+        val kind: SlotOutcomeKind
+    )
+
+    private suspend fun executeSingleSlot(
+        app: TelegramBackupApp,
+        dao: UploadQueueDao,
+        tdManager: TdClientManager,
+        settingsRepo: BackupSettingsRepository,
+        item: UploadQueueEntity,
+        onProgressUpdate: suspend (Long) -> Unit
+    ): SlotOutcome = coroutineScope {
+        // 1. Jika item sudah memiliki tdLocalMessageId, periksa status pesan TDLib terlebih dahulu (cegah duplikasi).
+        if (item.tdLocalMessageId != null) {
+            val existingOutcome = try {
+                handleExistingTdMessage(
+                    dao = dao,
+                    tdManager = tdManager,
+                    settingsRepo = settingsRepo,
+                    item = item,
+                    onProgressUpdate = { uploadedBytes ->
+                        launch { onProgressUpdate(uploadedBytes) }
+                    }
+                )
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    dao.resetSingleUploadingToPending(item.id, System.currentTimeMillis())
+                }
+                throw ce
+            }
+            if (existingOutcome != null) {
+                return@coroutineScope existingOutcome
+            }
+        }
+
+        var stagedFile: File? = null
+        var lastLinkJob: Job? = null
+        try {
+            val isVideo = item.mediaKind == MediaKind.VIDEO.name
+            val staged = MediaUploadFileHelper.stageForUpload(
+                context = applicationContext,
+                uriString = item.contentUri,
+                displayName = item.displayName,
+                mimeType = item.mimeType,
+                isVideo = isVideo,
+                knownWidth = item.width,
+                knownHeight = item.height,
+                knownDurationMillis = item.durationMillis
+            )
+            stagedFile = staged.file
+
+            val onQueued: (Long, Int?) -> Unit = { localMsgId, fileId ->
+                lastLinkJob = launch {
+                    dao.linkTdMessage(item.id, localMsgId, fileId, System.currentTimeMillis())
+                }
+            }
+
+            val lastReportedPct = AtomicInteger(-1)
+            val onProgress: (Long) -> Unit = { uploadedBytes ->
+                val pct = if (item.sizeBytes > 0L) {
+                    ((uploadedBytes * 100L) / item.sizeBytes).toInt().coerceIn(0, 100)
+                } else {
+                    0
+                }
+                val prev = lastReportedPct.get()
+                if (item.sizeBytes <= 0L || pct - prev >= PROGRESS_STEP_PERCENT || pct == 100) {
+                    if (lastReportedPct.compareAndSet(prev, pct)) {
+                        launch { onProgressUpdate(uploadedBytes) }
+                    }
+                }
+            }
+
+            val result = if (isVideo) {
+                tdManager.uploadVideoToSavedMessages(
+                    localPath = staged.file.absolutePath,
+                    caption = item.displayName,
+                    durationSeconds = staged.durationSeconds,
+                    width = staged.width,
+                    height = staged.height,
+                    onMessageQueued = onQueued,
+                    onProgress = onProgress
+                )
+            } else {
+                tdManager.uploadPhotoToSavedMessages(
+                    localPath = staged.file.absolutePath,
+                    caption = item.displayName,
+                    width = staged.width,
+                    height = staged.height,
+                    onMessageQueued = onQueued,
+                    onProgress = onProgress
+                )
+            }
+
+            lastLinkJob?.join()
+            dao.markUploaded(item.id, result.remoteMessageId, System.currentTimeMillis())
+            SlotOutcome(item.id, SlotOutcomeKind.UPLOADED)
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                lastLinkJob?.join()
+                dao.resetSingleUploadingToPending(item.id, System.currentTimeMillis())
+            }
+            SlotOutcome(item.id, SlotOutcomeKind.CANCELLED)
+        } catch (timeoutErr: TdTimeoutWithMessageException) {
+            val now = System.currentTimeMillis()
+            lastLinkJob?.join()
+            dao.linkTdMessage(item.id, timeoutErr.localMessageId, timeoutErr.tdFileId, now)
+            val decision = SmartBackupPolicy.classifyUploadFailure(
+                message = timeoutErr.message,
+                isTimeout = true,
+                currentRetryCount = item.retryCount
+            )
+            val status = SmartBackupPolicy.resolveFailureStatus(
+                currentRetryCount = item.retryCount,
+                maxRetries = SmartBackupPolicy.MAX_RETRIES
+            )
+            dao.markRetryOrFailedWithBackoff(
+                id = item.id,
+                status = status,
+                errorCategory = decision.category.name,
+                errorMessage = decision.displayMessage,
+                nextRetryAtMillis = now + decision.delayMillis,
+                nowMillis = now
+            )
+            SlotOutcome(item.id, SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS)
+        } catch (fnf: FileNotFoundException) {
+            val now = System.currentTimeMillis()
+            val decision = SmartBackupPolicy.classifyUploadFailure(
+                message = fnf.message,
+                isFileMissing = true,
+                currentRetryCount = item.retryCount
+            )
+            dao.markSkipped(item.id, decision.category.name, decision.displayMessage, now)
+            SlotOutcome(item.id, SlotOutcomeKind.SKIPPED_PERMANENT)
+        } catch (se: SecurityException) {
+            val now = System.currentTimeMillis()
+            val decision = SmartBackupPolicy.classifyUploadFailure(
+                message = se.message,
+                isPermissionRevoked = true,
+                currentRetryCount = item.retryCount
+            )
+            dao.deferToPending(item.id, decision.category.name, decision.displayMessage, now)
+            SlotOutcome(item.id, SlotOutcomeKind.PAUSE_PERMISSION)
+        } catch (tdErr: TdException) {
+            lastLinkJob?.join()
+            val now = System.currentTimeMillis()
+            val liveSettings = settingsRepo.current()
+            val offlineNow = !app.networkMonitor.isAllowed(liveSettings.networkMode)
+            val decision = SmartBackupPolicy.classifyUploadFailure(
+                errorCode = tdErr.code,
+                message = tdErr.message,
+                retryAfterSeconds = tdErr.retryAfterSeconds,
+                isDeviceOfflineOrDisallowed = offlineNow,
+                currentRetryCount = item.retryCount
+            )
+            when {
+                decision.category == UploadErrorCategory.FLOOD_WAIT -> {
+                    val until = now + decision.delayMillis
+                    settingsRepo.setFloodWaitUntil(until)
+                    val status = SmartBackupPolicy.resolveFailureStatus(
+                        currentRetryCount = item.retryCount,
+                        maxRetries = SmartBackupPolicy.MAX_RETRIES
+                    )
+                    dao.markRetryOrFailedWithBackoff(
+                        id = item.id,
+                        status = status,
+                        errorCategory = decision.category.name,
+                        errorMessage = decision.displayMessage,
+                        nextRetryAtMillis = until,
+                        nowMillis = now
+                    )
+                    SlotOutcome(item.id, SlotOutcomeKind.PAUSE_FLOOD_WAIT)
+                }
+                decision.shouldDeferWithoutRetryPenalty -> {
+                    dao.deferToPending(item.id, decision.category.name, decision.displayMessage, now)
+                    if (decision.shouldPauseQueue) {
+                        SlotOutcome(item.id, SlotOutcomeKind.PAUSE_NETWORK)
+                    } else {
+                        SlotOutcome(item.id, SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS)
+                    }
+                }
+                else -> {
+                    // Kesalahan non-flood pada satu file: tandai RETRY/FAILED lalu slot langsung ambil file berikutnya.
+                    dao.clearTdMessageLink(item.id, now)
+                    val status = SmartBackupPolicy.resolveFailureStatus(
+                        currentRetryCount = item.retryCount,
+                        maxRetries = SmartBackupPolicy.MAX_RETRIES
+                    )
+                    dao.markRetryOrFailedWithBackoff(
+                        id = item.id,
+                        status = status,
+                        errorCategory = decision.category.name,
+                        errorMessage = decision.displayMessage,
+                        nextRetryAtMillis = now + decision.delayMillis,
+                        nowMillis = now
+                    )
+                    SlotOutcome(item.id, SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS)
+                }
+            }
+        } catch (t: Throwable) {
+            lastLinkJob?.join()
+            val now = System.currentTimeMillis()
+            val liveSettings = settingsRepo.current()
+            val offlineNow = !app.networkMonitor.isAllowed(liveSettings.networkMode)
+            val decision = SmartBackupPolicy.classifyUploadFailure(
+                message = t.message,
+                isDeviceOfflineOrDisallowed = offlineNow,
+                currentRetryCount = item.retryCount
+            )
+            if (decision.shouldDeferWithoutRetryPenalty) {
+                dao.deferToPending(item.id, decision.category.name, decision.displayMessage, now)
+                if (decision.shouldPauseQueue) {
+                    SlotOutcome(item.id, SlotOutcomeKind.PAUSE_NETWORK)
+                } else {
+                    SlotOutcome(item.id, SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS)
+                }
+            } else {
+                val status = SmartBackupPolicy.resolveFailureStatus(
+                    currentRetryCount = item.retryCount,
+                    maxRetries = SmartBackupPolicy.MAX_RETRIES
+                )
+                dao.markRetryOrFailedWithBackoff(
+                    id = item.id,
+                    status = status,
+                    errorCategory = decision.category.name,
+                    errorMessage = decision.displayMessage,
+                    nextRetryAtMillis = now + decision.delayMillis,
+                    nowMillis = now
+                )
+                SlotOutcome(item.id, SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS)
+            }
+        } finally {
+            MediaUploadFileHelper.cleanup(stagedFile)
+        }
+    }
+
+    /**
+     * Memeriksa pesan TDLib yang sudah ada.
+     * Mengembalikan null jika pesan tidak ditemukan sehingga slot dapat melanjutkan upload baru.
+     */
     private suspend fun handleExistingTdMessage(
         dao: UploadQueueDao,
         tdManager: TdClientManager,
-        settingsRepo: id.tmpa.telegramautobackup.data.settings.BackupSettingsRepository,
+        settingsRepo: BackupSettingsRepository,
         item: UploadQueueEntity,
-        indexDisplay: Int,
-        remainingEstimate: Int
-    ): ExistingMessageAction {
-        val localMsgId = item.tdLocalMessageId ?: return ExistingMessageAction.PROCEED_FRESH_SEND
+        onProgressUpdate: (Long) -> Unit
+    ): SlotOutcome? {
+        val localMsgId = item.tdLocalMessageId ?: return null
         val now = System.currentTimeMillis()
 
         val status = try {
@@ -431,25 +623,23 @@ class MediaBackupWorker(
                 reason = "Status pesan TDLib belum dapat diperiksa; ditunda sementara.",
                 nowMillis = now
             )
-            return ExistingMessageAction.SKIP_THIS_PASS
+            return SlotOutcome(item.id, SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS)
         }
 
         return when (status) {
             is TdMessageCheckResult.Sent -> {
                 dao.markUploaded(item.id, status.remoteMessageId, now)
-                ExistingMessageAction.COMPLETED_UPLOADED
+                SlotOutcome(item.id, SlotOutcomeKind.UPLOADED)
             }
             is TdMessageCheckResult.StillSending -> {
                 try {
                     val result = tdManager.awaitPendingMessageUpload(
                         localMessageId = status.localMessageId,
                         tdFileId = status.tdFileId,
-                        onProgress = { uploadedBytes ->
-                            setForegroundSafeNoSuspend(uploadedBytes, item.sizeBytes, indexDisplay, remainingEstimate, item.displayName)
-                        }
+                        onProgress = onProgressUpdate
                     )
                     dao.markUploaded(item.id, result.remoteMessageId, System.currentTimeMillis())
-                    ExistingMessageAction.COMPLETED_UPLOADED
+                    SlotOutcome(item.id, SlotOutcomeKind.UPLOADED)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (timeoutErr: TdTimeoutWithMessageException) {
@@ -459,14 +649,19 @@ class MediaBackupWorker(
                         isTimeout = true,
                         currentRetryCount = item.retryCount
                     )
-                    dao.markFailedWithBackoff(
+                    val targetStatus = SmartBackupPolicy.resolveFailureStatus(
+                        currentRetryCount = item.retryCount,
+                        maxRetries = SmartBackupPolicy.MAX_RETRIES
+                    )
+                    dao.markRetryOrFailedWithBackoff(
                         id = item.id,
+                        status = targetStatus,
                         errorCategory = decision.category.name,
                         errorMessage = decision.displayMessage,
                         nextRetryAtMillis = tNow + decision.delayMillis,
                         nowMillis = tNow
                     )
-                    ExistingMessageAction.SKIP_THIS_PASS
+                    SlotOutcome(item.id, SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS)
                 } catch (tdErr: TdException) {
                     handleCheckedTdFailure(dao, settingsRepo, item, tdErr.code, tdErr.message, tdErr.retryAfterSeconds)
                 }
@@ -476,19 +671,19 @@ class MediaBackupWorker(
             }
             is TdMessageCheckResult.NotFound -> {
                 dao.clearTdMessageLink(item.id, now)
-                ExistingMessageAction.PROCEED_FRESH_SEND
+                null
             }
         }
     }
 
     private suspend fun handleCheckedTdFailure(
         dao: UploadQueueDao,
-        settingsRepo: id.tmpa.telegramautobackup.data.settings.BackupSettingsRepository,
+        settingsRepo: BackupSettingsRepository,
         item: UploadQueueEntity,
         code: Int,
         message: String,
         retryAfterSeconds: Double
-    ): ExistingMessageAction {
+    ): SlotOutcome {
         val now = System.currentTimeMillis()
         val decision = SmartBackupPolicy.classifyUploadFailure(
             errorCode = code,
@@ -500,64 +695,40 @@ class MediaBackupWorker(
             decision.category == UploadErrorCategory.FLOOD_WAIT -> {
                 val until = now + decision.delayMillis
                 settingsRepo.setFloodWaitUntil(until)
-                dao.markFailedWithBackoff(
+                val targetStatus = SmartBackupPolicy.resolveFailureStatus(
+                    currentRetryCount = item.retryCount,
+                    maxRetries = SmartBackupPolicy.MAX_RETRIES
+                )
+                dao.markRetryOrFailedWithBackoff(
                     id = item.id,
+                    status = targetStatus,
                     errorCategory = decision.category.name,
                     errorMessage = decision.displayMessage,
                     nextRetryAtMillis = until,
                     nowMillis = now
                 )
-                ExistingMessageAction.PAUSE_FLOOD_WAIT
+                SlotOutcome(item.id, SlotOutcomeKind.PAUSE_FLOOD_WAIT)
             }
             decision.shouldDeferWithoutRetryPenalty -> {
                 dao.deferToPending(item.id, decision.category.name, decision.displayMessage, now)
-                ExistingMessageAction.PAUSE_NETWORK
+                SlotOutcome(item.id, SlotOutcomeKind.PAUSE_NETWORK)
             }
             else -> {
                 dao.clearTdMessageLink(item.id, now)
-                dao.markFailedWithBackoff(
+                val targetStatus = SmartBackupPolicy.resolveFailureStatus(
+                    currentRetryCount = item.retryCount,
+                    maxRetries = SmartBackupPolicy.MAX_RETRIES
+                )
+                dao.markRetryOrFailedWithBackoff(
                     id = item.id,
+                    status = targetStatus,
                     errorCategory = decision.category.name,
                     errorMessage = decision.displayMessage,
                     nextRetryAtMillis = now + decision.delayMillis,
                     nowMillis = now
                 )
-                ExistingMessageAction.SKIP_THIS_PASS
+                SlotOutcome(item.id, SlotOutcomeKind.RETRY_OR_FAILED_THIS_PASS)
             }
-        }
-    }
-
-    /**
-     * Prioritas antrean ketat:
-     * 1) PENDING yang belum dicoba pada pass ini.
-     * 2) Hanya jika tidak ada PENDING lagi, ambil FAILED yang retryCount < MAX_RETRIES dan jadwal retry-nya tiba.
-     */
-    private suspend fun pickNextEligible(
-        dao: UploadQueueDao,
-        excludedIds: Set<Long>,
-        nowMillis: Long
-    ): UploadQueueEntity? {
-        val pendingCount = dao.countPending()
-        if (pendingCount > 0) {
-            val nextPending = if (excludedIds.isEmpty()) {
-                dao.getNextPending()
-            } else {
-                dao.getNextPendingExcluding(excludedIds.toList())
-            }
-            if (nextPending != null) return nextPending
-            // Masih ada PENDING namun semuanya sudah dicoba/ditunda pada pass ini;
-            // jangan langsung lompat ke FAILED jika masih ada PENDING tersisa!
-            return null
-        }
-
-        return if (excludedIds.isEmpty()) {
-            dao.getNextRetryableFailed(SmartBackupPolicy.MAX_RETRIES, nowMillis)
-        } else {
-            dao.getNextRetryableFailedExcluding(
-                SmartBackupPolicy.MAX_RETRIES,
-                nowMillis,
-                excludedIds.toList()
-            )
         }
     }
 
@@ -583,7 +754,6 @@ class MediaBackupWorker(
         val futureRetryAt = dao.getEarliestFutureRetryAt(SmartBackupPolicy.MAX_RETRIES, now)
 
         if (pausedForNetwork || !app.networkMonitor.isAllowed(settings.networkMode)) {
-            // Biarkan constraint jaringan + NetworkMonitor membangkitkan ulang saat internet tersedia.
             if (pendingCount > 0 || retryableNow > 0) {
                 BackupScheduler.enqueueContinuationUpload(
                     context = applicationContext,
@@ -638,31 +808,6 @@ class MediaBackupWorker(
         }
     }
 
-    private fun setForegroundSafeNoSuspend(
-        uploadedBytes: Long,
-        totalBytes: Long,
-        indexDisplay: Int,
-        remainingEstimate: Int,
-        displayName: String
-    ) {
-        // Progress untuk await pesan yang sudah ada tidak memblokir thread callback TDLib.
-        if (totalBytes <= 0L) return
-        val pct = ((uploadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
-        if (pct == 100) {
-            runCatching {
-                setForegroundAsync(
-                    BackupNotificationHelper.buildForegroundInfo(
-                        context = applicationContext,
-                        title = "Mengunggah ke Saved Messages ($indexDisplay · $remainingEstimate tersisa)",
-                        text = "$displayName ($pct%)",
-                        progress = pct,
-                        maxProgress = 100
-                    )
-                )
-            }
-        }
-    }
-
     private suspend fun waitForAuthReady(tdManager: TdClientManager): Boolean {
         val deadline = System.currentTimeMillis() + AUTH_READY_WAIT_MS
         while (System.currentTimeMillis() < deadline) {
@@ -684,12 +829,23 @@ class MediaBackupWorker(
     }
 
     companion object {
+        const val MAX_CONCURRENCY = SmartBackupPolicy.MAX_PARALLEL_UPLOADS
+
         private val uploadMutex = Mutex()
+        private val _activeUploads = MutableStateFlow<List<ActiveUploadProgress>>(emptyList())
+        val activeUploads: StateFlow<List<ActiveUploadProgress>> = _activeUploads.asStateFlow()
+
+        private fun clearActiveUploads() {
+            _activeUploads.value = emptyList()
+        }
+
         private const val MAX_ITEMS_PER_BATCH = 50
         private const val MAX_RUN_DURATION_MS = 8L * 60L * 1000L
         private const val CONTINUATION_DELAY_MS = 2_000L
         private const val RETRY_CONTINUATION_DELAY_MS = 5_000L
         private const val AUTH_READY_WAIT_MS = 20_000L
         private const val AUTH_RETRY_DELAY_MS = 30_000L
+        private const val NOTIFICATION_THROTTLE_MS = 500L
+        private const val PROGRESS_STEP_PERCENT = 2
     }
 }

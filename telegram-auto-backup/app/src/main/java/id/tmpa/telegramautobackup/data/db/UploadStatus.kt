@@ -4,6 +4,7 @@ enum class UploadStatus {
     PENDING,
     UPLOADING,
     UPLOADED,
+    RETRY,
     FAILED,
     SKIPPED
 }

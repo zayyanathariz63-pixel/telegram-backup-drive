@@ -13,11 +13,13 @@ import id.tmpa.telegramautobackup.data.recovery.RecoveryApplyResult
 import id.tmpa.telegramautobackup.data.recovery.RecoveryPreviewState
 import id.tmpa.telegramautobackup.data.settings.BackupNetworkMode
 import id.tmpa.telegramautobackup.data.settings.BackupSettings
+import id.tmpa.telegramautobackup.domain.ActiveUploadProgress
 import id.tmpa.telegramautobackup.domain.SmartBackupPolicy
 import id.tmpa.telegramautobackup.tdlib.TdAuthState
 import id.tmpa.telegramautobackup.tdlib.TdClientManager
 import id.tmpa.telegramautobackup.tdlib.TdConnectionStatus
 import id.tmpa.telegramautobackup.work.BackupScheduler
+import id.tmpa.telegramautobackup.work.MediaBackupWorker
 import id.tmpa.telegramautobackup.work.NetworkAvailability
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,6 +53,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val recentUploads: StateFlow<List<UploadQueueEntity>> = dao.observeRecent(40)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val activeUploads: StateFlow<List<ActiveUploadProgress>> = MediaBackupWorker.activeUploads
 
     private val _mediaAccessStatus = MutableStateFlow(
         MediaPermissionHelper.getMediaAccessStatus(app)
@@ -114,6 +118,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "Total: ${result.manifest.counts.total} media " +
                         "(UPLOADED: ${result.manifest.counts.uploaded}, " +
                         "PENDING: ${result.manifest.counts.pending}, " +
+                        "RETRY: ${result.manifest.counts.retry}, " +
                         "FAILED: ${result.manifest.counts.failed}). " +
                         "Session TDLib & kunci Keystore tidak diekspor demi keamanan."
             } catch (t: Throwable) {
@@ -134,13 +139,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshEstimatedBackupSize()
                 val current = settingsRepo.current()
                 BackupScheduler.syncAllSchedules(app, current.networkMode, current.isPaused)
-                if (!current.isPaused && result.pendingAfterRestore + result.failedAfterRestore > 0) {
+                if (!current.isPaused && result.pendingAfterRestore + result.retryAfterRestore + result.failedAfterRestore > 0) {
                     BackupScheduler.enqueueImmediateUpload(app, current.networkMode)
                 }
                 _actionMessage.value =
                     "Restore selesai (schema sumber v${result.sourceSchemaVersion}): " +
                         "UPLOADED=${result.uploadedAfterRestore}, " +
                         "PENDING=${result.pendingAfterRestore}, " +
+                        "RETRY=${result.retryAfterRestore}, " +
                         "FAILED=${result.failedAfterRestore}, " +
                         "SKIPPED=${result.skippedAfterRestore}. " +
                         "Silakan login ulang ke Telegram jika session lama tidak tersedia."

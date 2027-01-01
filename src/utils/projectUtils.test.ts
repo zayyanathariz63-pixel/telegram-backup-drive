@@ -344,5 +344,57 @@ test('Recovery Center invariants are enforced without breaking existing migratio
   assert.ok(unitTest.includes('evaluateAgainstStoredReferences_distinguishesExactAndNeedsReview'));
 });
 
+test('Smart Parallel Upload invariants are enforced across policy, DAO, TDLib, worker, UI, and tests', () => {
+  const byPath = (rel: string) => {
+    const file = PROJECT_FILES.find((f) => f.path === rel);
+    assert.ok(file, `Missing file: ${rel}`);
+    return file.content;
+  };
 
+  const statusEnum = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/UploadStatus.kt');
+  assert.ok(statusEnum.includes('RETRY'));
 
+  const policy = byPath('app/src/main/java/id/tmpa/telegramautobackup/domain/SmartBackupPolicy.kt');
+  assert.ok(policy.includes('MAX_PARALLEL_UPLOADS = 2'));
+  assert.ok(policy.includes('sortByLargestByteSizeFirst('));
+  assert.ok(policy.includes('resolveFailureStatus('));
+  assert.ok(policy.includes('data class ActiveUploadProgress('));
+
+  const dao = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/db/UploadQueueDao.kt');
+  assert.ok(dao.includes('CASE WHEN sizeBytes > 0 THEN 0 ELSE 1 END ASC'));
+  assert.ok(dao.includes('sizeBytes DESC'));
+  assert.ok(dao.includes('claimForUploadAtomic('));
+  assert.ok(dao.includes('claimNextEligibleForUpload('));
+  assert.ok(dao.includes("WHERE id = :id\n          AND status IN ('PENDING', 'RETRY', 'FAILED')"));
+  assert.ok(dao.includes('resetSingleUploadingToPending('));
+  assert.ok(dao.includes('markRetryOrFailedWithBackoff('));
+
+  const tdClient = byPath('app/src/main/java/id/tmpa/telegramautobackup/tdlib/TdClientManager.kt');
+  assert.ok(tdClient.includes('accountMutex.withLock'));
+  assert.ok(tdClient.includes('fileIdToMessageId.remove(tdFileId, localMessageId)'));
+  assert.ok(tdClient.includes('pendingByMessageId.remove(localMessageId, pending)'));
+
+  const worker = byPath('app/src/main/java/id/tmpa/telegramautobackup/work/MediaBackupWorker.kt');
+  assert.ok(worker.includes('MAX_CONCURRENCY = SmartBackupPolicy.MAX_PARALLEL_UPLOADS'));
+  assert.ok(worker.includes('supervisorScope'));
+  assert.ok(worker.includes('Channel<SlotOutcome>'));
+  assert.ok(worker.includes('claimNextEligibleForUpload('));
+  assert.ok(worker.includes('resetSingleUploadingToPending('));
+  assert.ok(worker.includes('activeUploads: StateFlow<List<ActiveUploadProgress>>'));
+  assert.ok(!worker.includes('dao.resetStuckUploading(System.currentTimeMillis())'), 'Slots must never globally reset other active uploads');
+
+  const mainActivity = byPath('app/src/main/java/id/tmpa/telegramautobackup/MainActivity.kt');
+  assert.ok(mainActivity.includes('activeUploads by viewModel.activeUploads.collectAsStateWithLifecycle()'));
+  assert.ok(mainActivity.includes('Upload aktif: ${activeUploads.size}/${MediaBackupWorker.MAX_CONCURRENCY}'));
+  assert.ok(mainActivity.includes('CountColumn("Retry", counts.retry)'));
+  assert.ok(mainActivity.includes('ukuran tidak diketahui'));
+
+  const testFile = byPath('app/src/test/java/id/tmpa/telegramautobackup/SmartParallelUploadTest.kt');
+  assert.ok(testFile.includes('scenario1And2_sortsTenVariedFilesLargestFirstAndPicksTopTwo'));
+  assert.ok(testFile.includes('scenario3And4And10_neverExceedsTwoConcurrentRefillsImmediatelyAndProcessesAll'));
+  assert.ok(testFile.includes('scenario5_singleFileFailureDoesNotBlockOtherSlotAndUsesRetryThenFailed'));
+  assert.ok(testFile.includes('scenario6_networkDisconnectDefersBothActiveWithoutRetryPenaltyAndResumes'));
+  assert.ok(testFile.includes('scenario7_processRestartRecoversStuckUploadingKeepingTdLocalMessageId'));
+  assert.ok(testFile.includes('scenario8_uploadedItemsAreNeverReUploaded'));
+  assert.ok(testFile.includes('scenario9_atomicClaimPreventsTwoWorkersFromClaimingSameFile'));
+});

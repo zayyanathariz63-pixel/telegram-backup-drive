@@ -58,8 +58,10 @@ import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
 import id.tmpa.telegramautobackup.data.db.UploadStatus
 import id.tmpa.telegramautobackup.data.settings.BackupNetworkMode
 import id.tmpa.telegramautobackup.data.settings.BackupSettings
+import id.tmpa.telegramautobackup.domain.ActiveUploadProgress
 import id.tmpa.telegramautobackup.tdlib.TdAuthState
 import id.tmpa.telegramautobackup.tdlib.TdConnectionStatus
+import id.tmpa.telegramautobackup.work.MediaBackupWorker
 import id.tmpa.telegramautobackup.work.NetworkAvailability
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -88,6 +90,7 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val queueCounts by viewModel.queueCounts.collectAsStateWithLifecycle()
     val recentUploads by viewModel.recentUploads.collectAsStateWithLifecycle()
+    val activeUploads by viewModel.activeUploads.collectAsStateWithLifecycle()
     val mediaAccess by viewModel.mediaAccessStatus.collectAsStateWithLifecycle()
     val actionMessage by viewModel.actionMessage.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
@@ -210,7 +213,7 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
                 settings = settings,
                 hasMediaAccess = mediaAccess != MediaAccessStatus.DENIED,
                 isBusy = isBusy,
-                hasFailed = queueCounts.failed > 0,
+                hasFailed = queueCounts.failed > 0 || queueCounts.retry > 0,
                 onSelectNetworkMode = viewModel::setNetworkMode,
                 onTogglePause = { viewModel.setPaused(!settings.isPaused) },
                 onScanAndBackupNow = viewModel::scanAndBackupNow,
@@ -221,6 +224,7 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
         item {
             QueueSummaryCard(
                 counts = queueCounts,
+                activeUploads = activeUploads,
                 settings = settings,
                 networkAvailability = networkAvailability
             )
@@ -664,13 +668,14 @@ private fun ControlsCard(
 @Composable
 private fun QueueSummaryCard(
     counts: QueueCounts,
+    activeUploads: List<ActiveUploadProgress>,
     settings: BackupSettings,
     networkAvailability: NetworkAvailability
 ) {
     val dateFormat = remember { SimpleDateFormat("dd MMM HH:mm:ss", Locale.getDefault()) }
     val now = System.currentTimeMillis()
     val waitingNetwork = !networkAvailability.isAllowedFor(settings.networkMode) &&
-        (counts.pending > 0 || counts.failed > 0)
+        (counts.pending > 0 || counts.retry > 0 || counts.failed > 0)
     val effectiveNextRetryAt = maxOf(
         counts.nextRetryAtMillis,
         if (settings.floodWaitUntilMillis > now) settings.floodWaitUntilMillis else 0L
@@ -682,7 +687,7 @@ private fun QueueSummaryCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "Monitoring Smart Backup Engine",
+                text = "Monitoring Smart Parallel Upload",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium
             )
@@ -694,8 +699,61 @@ private fun QueueSummaryCard(
                 CountColumn("Terkirim", counts.uploaded)
                 CountColumn("Pending", counts.pending)
                 CountColumn("Upload", counts.uploading)
+                CountColumn("Retry", counts.retry)
                 CountColumn("Gagal", counts.failed)
             }
+
+            HorizontalDivider()
+            Text(
+                text = "Upload aktif: ${activeUploads.size}/${MediaBackupWorker.MAX_CONCURRENCY} (prioritas ukuran terbesar)",
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = if (activeUploads.isNotEmpty()) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+            if (activeUploads.isNotEmpty()) {
+                activeUploads.forEachIndexed { idx, slot ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Slot ${idx + 1}: ${slot.displayName}",
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (slot.hasKnownSize) {
+                                    "${formatBytes(slot.sizeBytes)} · ${slot.progressPercent}%"
+                                } else {
+                                    "ukuran tidak diketahui"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (slot.hasKnownSize) {
+                            LinearProgressIndicator(
+                                progress = { (slot.progressPercent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+            }
+
             if (counts.skipped > 0) {
                 Text(
                     text = "Dilewati (file hilang/tidak terbaca): ${counts.skipped}",
@@ -726,7 +784,7 @@ private fun QueueSummaryCard(
             )
 
             val waitingQueueText = if (waitingNetwork) {
-                "Menunggu jaringan: ${counts.pending + counts.failed} media siap dilanjutkan otomatis"
+                "Menunggu jaringan: ${counts.pending + counts.retry + counts.failed} media siap dilanjutkan otomatis"
             } else {
                 "Menunggu jaringan: 0"
             }
@@ -806,6 +864,7 @@ private fun UploadItemRow(item: UploadQueueEntity) {
         UploadStatus.PENDING.name -> "Menunggu"
         UploadStatus.UPLOADING.name -> "Mengunggah"
         UploadStatus.UPLOADED.name -> "Terkirim"
+        UploadStatus.RETRY.name -> "Menunggu retry (percobaan ${item.retryCount})"
         UploadStatus.FAILED.name -> "Gagal (percobaan ${item.retryCount})"
         UploadStatus.SKIPPED.name -> "Dilewati"
         else -> item.status
@@ -894,7 +953,7 @@ private fun DataMigrationSettingsCard(
     onCancelRecoveryClick: () -> Unit
 ) {
     val dateFormat = remember { SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault()) }
-    val unfinished = counts.pending + counts.uploading + counts.failed
+    val unfinished = counts.pending + counts.uploading + counts.retry + counts.failed
     var showPasteJsonBox by rememberSaveable { mutableStateOf(false) }
     var pastedJsonText by rememberSaveable { mutableStateOf("") }
 
@@ -1199,6 +1258,7 @@ private fun DataMigrationSettingsCard(
 
 private fun formatBytes(bytes: Long): String {
     return when {
+        bytes <= 0L -> "ukuran tidak diketahui"
         bytes < 1024L -> "$bytes B"
         bytes < 1024L * 1024L -> String.format(Locale.getDefault(), "%.1f KB", bytes / 1024.0)
         else -> String.format(Locale.getDefault(), "%.1f MB", bytes / (1024.0 * 1024.0))

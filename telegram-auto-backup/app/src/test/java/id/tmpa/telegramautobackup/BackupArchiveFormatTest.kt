@@ -166,6 +166,7 @@ class BackupArchiveFormatTest {
     @Test
     fun normalizeRestoredStatus_convertsUploadingToPending() {
         assertEquals("UPLOADED", BackupArchiveFormat.normalizeRestoredStatus("UPLOADED"))
+        assertEquals("RETRY", BackupArchiveFormat.normalizeRestoredStatus("RETRY"))
         assertEquals("FAILED", BackupArchiveFormat.normalizeRestoredStatus("FAILED"))
         assertEquals("SKIPPED", BackupArchiveFormat.normalizeRestoredStatus("SKIPPED"))
         assertEquals("PENDING", BackupArchiveFormat.normalizeRestoredStatus("UPLOADING"))
