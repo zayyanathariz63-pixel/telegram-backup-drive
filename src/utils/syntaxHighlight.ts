@@ -281,6 +281,15 @@ export function highlightLines(
     if (language === 'properties') {
       return tokenizeProperties(line);
     }
+    if (language === 'shell') {
+      if (line.trimStart().startsWith('#')) {
+        return [{ type: 'comment', value: line }];
+      }
+      return [{ type: 'plain', value: line }];
+    }
+    if (language === 'text') {
+      return [{ type: 'plain', value: line }];
+    }
     return tokenizeMarkdown(line);
   });
 }

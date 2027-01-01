@@ -43,7 +43,7 @@ export function StructureOverview({ files, onOpenFile }: StructureOverviewProps)
           Struktur & Konfigurasi Proyek
         </h1>
         <p className="mt-1.5 text-sm text-slate-600">
-          Ringkasan seluruh file Android yang direkonstruksi sesuai lampiran asli, beserta konfigurasi Gradle dan izin Manifest yang terbaca langsung dari kode sumber.
+          Ringkasan seluruh file Android Telegram Auto Backup dengan integrasi TDLib resmi (arm64-v8a), konfigurasi Gradle/KSP, dan izin Manifest yang terbaca langsung dari kode sumber.
         </p>
       </div>
 
@@ -54,7 +54,7 @@ export function StructureOverview({ files, onOpenFile }: StructureOverviewProps)
               Pohon Direktori
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              9 file tersimpan pada direktori telegram-auto-backup/
+              {files.length} file teks tersimpan pada direktori telegram-auto-backup/ (ditambah binary gradle-wrapper.jar)
             </p>
           </div>
           <button

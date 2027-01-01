@@ -1,0 +1,126 @@
+name: Build Android Debug APK (Official TDLib arm64-v8a)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "telegram-auto-backup/**"
+      - ".github/workflows/build-android-debug.yml"
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - "telegram-auto-backup/**"
+      - ".github/workflows/build-android-debug.yml"
+  workflow_dispatch:
+
+env:
+  TDLIB_COMMIT: "9a39f2e94e80979bd874e115c1052b59135afceb"
+  OPENSSL_VERSION: "OpenSSL_1_1_1w"
+  ANDROID_NDK_VERSION: "23.2.8568313"
+  ANDROID_API_LEVEL: "26"
+  TARGET_ABI: "arm64-v8a"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ccache \
+            curl \
+            g++ \
+            git \
+            gperf \
+            make \
+            ninja-build \
+            perl \
+            php-cli \
+            sed \
+            tar \
+            unzip
+
+      - name: Set up Android SDK packages (API 34 for TDLib Javadoc, API 35 for app, NDK, CMake)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "cmake;3.22.1" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "platforms;android-34" \
+            "platforms;android-35"
+
+      - name: Restore cached TDLib arm64-v8a output (libtdjni.so + Java bindings)
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: telegram-auto-backup/.tdlib-build/output
+          key: tdlib-${{ env.TDLIB_COMMIT }}-${{ env.OPENSSL_VERSION }}-ndk${{ env.ANDROID_NDK_VERSION }}-api${{ env.ANDROID_API_LEVEL }}-${{ env.TARGET_ABI }}
+
+      - name: Build official TDLib arm64-v8a (native + matching Java bindings)
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        working-directory: telegram-auto-backup
+        run: |
+          chmod +x scripts/build-tdlib-arm64.sh
+          bash scripts/build-tdlib-arm64.sh
+
+      - name: Install cached TDLib outputs into app module
+        if: steps.tdlib-cache.outputs.cache-hit == 'true'
+        working-directory: telegram-auto-backup
+        run: |
+          OUT=".tdlib-build/output"
+          rm -rf "app/src/main/jniLibs/${TARGET_ABI}" "app/src/main/java/org/drinkless/tdlib"
+          mkdir -p "app/src/main/jniLibs/${TARGET_ABI}" "app/src/main/java/org/drinkless/tdlib"
+          cp -p "${OUT}/jniLibs/${TARGET_ABI}/libtdjni.so" "app/src/main/jniLibs/${TARGET_ABI}/libtdjni.so"
+          cp -p "${OUT}/java/org/drinkless/tdlib/Client.java" "app/src/main/java/org/drinkless/tdlib/Client.java"
+          cp -p "${OUT}/java/org/drinkless/tdlib/TdApi.java" "app/src/main/java/org/drinkless/tdlib/TdApi.java"
+          cp -p "${OUT}/tdlib-build-manifest.txt" "tdlib-build-manifest.txt"
+
+      - name: Verify TDLib native & Java bindings provenance
+        working-directory: telegram-auto-backup
+        run: |
+          test -s "app/src/main/jniLibs/${TARGET_ABI}/libtdjni.so"
+          test -s "app/src/main/java/org/drinkless/tdlib/Client.java"
+          test -s "app/src/main/java/org/drinkless/tdlib/TdApi.java"
+          cat tdlib-build-manifest.txt
+          grep -q "tdlib_commit=${TDLIB_COMMIT}" tdlib-build-manifest.txt
+
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Build Debug APK
+        working-directory: telegram-auto-backup
+        env:
+          # Optional GitHub repository secrets; empty fallback allows building an APK
+          # where users configure API ID/Hash locally on-device via Android Keystore.
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleDebug
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-auto-backup-debug-arm64-v8a
+          if-no-files-found: error
+          path: |
+            telegram-auto-backup/app/build/outputs/apk/debug/app-debug.apk
+            telegram-auto-backup/tdlib-build-manifest.txt

@@ -1,0 +1,23 @@
+# Android / Gradle local artifacts
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+
+# Signing keystores (never commit)
+*.jks
+*.keystore
+
+# Local TDLib build artifacts & generated JNI/Java outputs
+# Both native libtdjni.so and org.drinkless.tdlib bindings are built from
+# the same pinned tdlib/td commit by scripts/build-tdlib-arm64.sh (or CI).
+.tdlib-build/
+app/src/main/jniLibs/
+app/src/main/java/org/drinkless/tdlib/
+tdlib-build-manifest.txt

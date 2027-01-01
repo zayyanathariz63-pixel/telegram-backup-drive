@@ -204,7 +204,7 @@ export function parseGradleSummary(files: ProjectFile[]): GradleSummary {
     targetSdk: matchField(appBuild, /targetSdk\s*=\s*(\d+)/),
     versionCode: matchField(appBuild, /versionCode\s*=\s*(\d+)/),
     versionName: matchField(appBuild, /versionName\s*=\s*"([^"]+)"/),
-    composeEnabled: /buildFeatures\s*\{\s*compose\s*=\s*true\s*\}/.test(appBuild),
+    composeEnabled: /buildFeatures\s*\{[^}]*\bcompose\s*=\s*true\b[^}]*\}/.test(appBuild),
     plugins,
     dependencies,
   };

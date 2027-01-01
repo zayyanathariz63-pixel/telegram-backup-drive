@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Telegram Auto Backup</string>
+    <string name="notification_channel_backup">Backup Media Telegram</string>
+    <string name="notification_channel_backup_desc">Menampilkan progres pemindaian dan upload foto/video ke Saved Messages.</string>
+</resources>

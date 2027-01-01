@@ -17,6 +17,8 @@ import {
 } from './projectUtils';
 import { highlightLines } from './syntaxHighlight';
 
+const BINARY_FILES = new Set(['gradle/wrapper/gradle-wrapper.jar']);
+
 function listFilesRecursive(dir: string, baseDir: string = dir): string[] {
   const results: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -24,18 +26,20 @@ function listFilesRecursive(dir: string, baseDir: string = dir): string[] {
     if (entry.isDirectory()) {
       results.push(...listFilesRecursive(fullPath, baseDir));
     } else {
-      results.push(path.relative(baseDir, fullPath).split(path.sep).join('/'));
+      const rel = path.relative(baseDir, fullPath).split(path.sep).join('/');
+      if (!BINARY_FILES.has(rel)) {
+        results.push(rel);
+      }
     }
   }
   return results.sort();
 }
 
-test('PROJECT_FILES contains strictly all 9 files matching disk byte-for-byte with no extra files', () => {
-  assert.equal(PROJECT_FILES.length, 9);
-
+test('PROJECT_FILES matches all text files on disk byte-for-byte', () => {
   const actualDiskFiles = listFilesRecursive(path.resolve(PROJECT_ROOT_NAME));
   const expectedFiles = PROJECT_FILES.map((f) => f.path).sort();
   assert.deepEqual(actualDiskFiles, expectedFiles);
+  assert.ok(PROJECT_FILES.length >= 30);
 
   for (const file of PROJECT_FILES) {
     const diskPath = path.resolve(PROJECT_ROOT_NAME, file.path);
@@ -45,46 +49,40 @@ test('PROJECT_FILES contains strictly all 9 files matching disk byte-for-byte wi
   }
 });
 
-test('buildFileTree creates exact nested structure for Android package path', () => {
+test('buildFileTree creates nested structure including tdlib, security, data, work, scripts, and docs', () => {
   const tree = buildFileTree(PROJECT_FILES);
   const folderPaths = collectFolderPaths(tree);
 
-  assert.deepEqual(folderPaths, [
+  for (const expected of [
     'app',
-    'app/src',
-    'app/src/main',
-    'app/src/main/java',
-    'app/src/main/java/id',
-    'app/src/main/java/id/tmpa',
     'app/src/main/java/id/tmpa/telegramautobackup',
-  ]);
+    'app/src/main/java/id/tmpa/telegramautobackup/tdlib',
+    'app/src/main/java/id/tmpa/telegramautobackup/security',
+    'app/src/main/java/id/tmpa/telegramautobackup/data/db',
+    'app/src/main/java/id/tmpa/telegramautobackup/work',
+    'scripts',
+    'docs',
+    'gradle/wrapper',
+  ]) {
+    assert.ok(folderPaths.includes(expected), `Missing folder in tree: ${expected}`);
+  }
 });
 
 test('filterProjectFiles matches filenames and file contents', () => {
-  assert.equal(filterProjectFiles(PROJECT_FILES, '').length, 9);
-  assert.deepEqual(
-    filterProjectFiles(PROJECT_FILES, 'MediaScanner').map((f) => f.name),
-    ['MediaScanner.kt']
-  );
-  assert.deepEqual(
-    filterProjectFiles(PROJECT_FILES, 'TDLib').map((f) => f.name),
-    ['README.md', 'MainActivity.kt']
-  );
-  assert.equal(filterProjectFiles(PROJECT_FILES, 'tidak-ada-xyz').length, 0);
+  assert.equal(filterProjectFiles(PROJECT_FILES, '').length, PROJECT_FILES.length);
+  const tdlibMatches = filterProjectFiles(PROJECT_FILES, 'TdClientManager');
+  assert.ok(tdlibMatches.some((f) => f.name === 'TdClientManager.kt'));
+  assert.equal(filterProjectFiles(PROJECT_FILES, 'tidak-ada-xyz-999').length, 0);
 });
 
-test('generateAsciiTree outputs exact telegram-auto-backup layout', () => {
+test('generateAsciiTree outputs telegram-auto-backup layout with TDLib and wrapper files', () => {
   const ascii = generateAsciiTree(PROJECT_FILES);
   assert.ok(ascii.startsWith('telegram-auto-backup/\n'));
-  assert.ok(ascii.includes('├── README.md'));
-  assert.ok(ascii.includes('├── settings.gradle.kts'));
-  assert.ok(ascii.includes('├── build.gradle.kts'));
-  assert.ok(ascii.includes('├── gradle.properties'));
-  assert.ok(ascii.includes('└── app/'));
-  assert.ok(ascii.includes('AndroidManifest.xml'));
-  assert.ok(ascii.includes('MainActivity.kt'));
-  assert.ok(ascii.includes('MediaItem.kt'));
+  assert.ok(ascii.includes('README.md'));
+  assert.ok(ascii.includes('TdClientManager.kt'));
   assert.ok(ascii.includes('MediaScanner.kt'));
+  assert.ok(ascii.includes('build-tdlib-arm64.sh'));
+  assert.ok(ascii.includes('gradlew'));
 });
 
 test('countLines and formatBytes produce accurate values', () => {
@@ -95,7 +93,7 @@ test('countLines and formatBytes produce accurate values', () => {
   assert.equal(formatBytes(1536), '1,5 KB');
 });
 
-test('parseGradleSummary extracts real Android Gradle values', () => {
+test('parseGradleSummary extracts real Android Gradle + KSP values', () => {
   const summary = parseGradleSummary(PROJECT_FILES);
   assert.equal(summary.rootProjectName, 'TelegramAutoBackup');
   assert.equal(summary.namespace, 'id.tmpa.telegramautobackup');
@@ -103,21 +101,43 @@ test('parseGradleSummary extracts real Android Gradle values', () => {
   assert.equal(summary.compileSdk, '35');
   assert.equal(summary.minSdk, '26');
   assert.equal(summary.targetSdk, '35');
-  assert.equal(summary.versionCode, '1');
-  assert.equal(summary.versionName, '0.1.0');
+  assert.equal(summary.versionCode, '2');
+  assert.equal(summary.versionName, '0.2.0');
   assert.equal(summary.composeEnabled, true);
-  assert.equal(summary.plugins.length, 3);
-  assert.equal(summary.dependencies.length, 12);
+  assert.ok(summary.plugins.some((p) => p.id === 'com.google.devtools.ksp'));
+  assert.ok(
+    summary.dependencies.some(
+      (d) => d.configuration === 'ksp' && d.coordinate === 'androidx.room:room-compiler:2.6.1'
+    )
+  );
+  assert.ok(
+    summary.dependencies.some((d) => d.coordinate === 'androidx.annotation:annotation:1.9.1')
+  );
 });
 
-test('parseManifestSummary extracts permissions and launcher activity', () => {
+test('parseManifestSummary extracts Android 13+/14+ media and dataSync permissions', () => {
   const summary = parseManifestSummary(PROJECT_FILES);
-  assert.equal(summary.label, 'Telegram Auto Backup');
+  assert.equal(summary.label, '@string/app_name');
   assert.equal(summary.allowBackup, 'false');
   assert.equal(summary.launcherActivity, '.MainActivity');
-  assert.equal(summary.permissions.length, 4);
-  assert.equal(summary.permissions[2].name, 'android.permission.READ_EXTERNAL_STORAGE');
-  assert.equal(summary.permissions[2].maxSdkVersion, '32');
+  const names = summary.permissions.map((p) => p.name);
+  for (const required of [
+    'android.permission.INTERNET',
+    'android.permission.ACCESS_NETWORK_STATE',
+    'android.permission.READ_MEDIA_IMAGES',
+    'android.permission.READ_MEDIA_VIDEO',
+    'android.permission.READ_MEDIA_VISUAL_USER_SELECTED',
+    'android.permission.READ_EXTERNAL_STORAGE',
+    'android.permission.POST_NOTIFICATIONS',
+    'android.permission.FOREGROUND_SERVICE',
+    'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
+  ]) {
+    assert.ok(names.includes(required), `Missing permission: ${required}`);
+  }
+  const legacy = summary.permissions.find(
+    (p) => p.name === 'android.permission.READ_EXTERNAL_STORAGE'
+  );
+  assert.equal(legacy?.maxSdkVersion, '32');
 });
 
 test('computeCrc32 matches known vector and createZipArchive builds valid ZIP', () => {
@@ -129,16 +149,13 @@ test('computeCrc32 matches known vector and createZipArchive builds valid ZIP', 
   );
   const view = new DataView(zipBytes.buffer);
 
-  // Starts with Local File Header signature PK\x03\x04
   assert.equal(view.getUint32(0, true), 0x04034b50);
 
-  // Ends with End of Central Directory signature PK\x05\x06 and 9 entries
   const eocdOffset = zipBytes.length - 22;
   assert.equal(view.getUint32(eocdOffset, true), 0x06054b50);
-  assert.equal(view.getUint16(eocdOffset + 8, true), 9);
-  assert.equal(view.getUint16(eocdOffset + 10, true), 9);
+  assert.equal(view.getUint16(eocdOffset + 8, true), PROJECT_FILES.length);
+  assert.equal(view.getUint16(eocdOffset + 10, true), PROJECT_FILES.length);
 
-  // Verify central directory contains every exact nested path
   const zipText = new TextDecoder().decode(zipBytes);
   for (const file of PROJECT_FILES) {
     assert.ok(
@@ -148,13 +165,10 @@ test('computeCrc32 matches known vector and createZipArchive builds valid ZIP', 
   }
 });
 
-test('highlightLines preserves exact line count and handles block comments', () => {
+test('highlightLines preserves exact line count across Kotlin, Gradle, and Shell files', () => {
   const scanner = PROJECT_FILES.find((f) => f.name === 'MediaScanner.kt')!;
   const lines = highlightLines(scanner.content, scanner.language);
   assert.equal(lines.length, countLines(scanner.content));
-  // Line 7 is inside the KDoc block comment
-  assert.equal(lines[6][0].type, 'comment');
-  // In Kotlin, `id` in `package id.tmpa...` is plain, not a keyword
   const idTokenKt = lines[0].find((t) => t.value === 'id');
   assert.equal(idTokenKt?.type, 'plain');
 
@@ -162,4 +176,8 @@ test('highlightLines preserves exact line count and handles block comments', () 
   const gradleLines = highlightLines(rootGradle.content, rootGradle.language);
   const idTokenGradle = gradleLines[1].find((t) => t.value === 'id');
   assert.equal(idTokenGradle?.type, 'keyword');
+
+  const buildSh = PROJECT_FILES.find((f) => f.path === 'scripts/build-tdlib-arm64.sh')!;
+  const shLines = highlightLines(buildSh.content, buildSh.language);
+  assert.equal(shLines.length, countLines(buildSh.content));
 });

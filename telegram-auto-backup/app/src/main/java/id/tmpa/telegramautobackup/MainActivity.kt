@@ -1,61 +1,728 @@
 package id.tmpa.telegramautobackup
 
 import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import id.tmpa.telegramautobackup.data.db.QueueCounts
+import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
+import id.tmpa.telegramautobackup.data.db.UploadStatus
+import id.tmpa.telegramautobackup.data.settings.BackupNetworkMode
+import id.tmpa.telegramautobackup.data.settings.BackupSettings
+import id.tmpa.telegramautobackup.tdlib.TdAuthState
+import id.tmpa.telegramautobackup.tdlib.TdConnectionStatus
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
-    private val requestMediaPermission =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-            val granted = result.values.any { it }
-            setContent { BackupHome(mediaPermissionGranted = granted) }
-        }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val permissions = if (Build.VERSION.SDK_INT >= 33) {
-            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-        } else {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-        val alreadyGranted = permissions.any {
-            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
-        }
         setContent {
-            BackupHome(
-                mediaPermissionGranted = alreadyGranted,
-                onRequestPermission = { requestMediaPermission.launch(permissions) }
+            MaterialTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    BackupHomeScreen()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
+    val context = LocalContext.current
+    val authState by viewModel.authState.collectAsStateWithLifecycle()
+    val connectionStatus by viewModel.connectionStatus.collectAsStateWithLifecycle()
+    val tdError by viewModel.tdError.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val queueCounts by viewModel.queueCounts.collectAsStateWithLifecycle()
+    val recentUploads by viewModel.recentUploads.collectAsStateWithLifecycle()
+    val mediaAccess by viewModel.mediaAccessStatus.collectAsStateWithLifecycle()
+    val actionMessage by viewModel.actionMessage.collectAsStateWithLifecycle()
+    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissions()
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    val notificationGranted = MediaPermissionHelper.isNotificationPermissionGranted(context)
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Telegram Auto Backup",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Tujuan: Telegram Saved Messages · TDLib resmi (arm64-v8a)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        if (!actionMessage.isNullOrBlank() || !tdError.isNullOrBlank()) {
+            item {
+                MessageCard(
+                    message = tdError ?: actionMessage.orEmpty(),
+                    onDismiss = { viewModel.dismissMessage() }
+                )
+            }
+        }
+
+        item {
+            PermissionCard(
+                mediaAccess = mediaAccess,
+                notificationGranted = notificationGranted,
+                onRequestMedia = {
+                    mediaPermissionLauncher.launch(MediaPermissionHelper.requiredMediaPermissions())
+                },
+                onRequestNotification = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+            )
+        }
+
+        item {
+            AuthCard(
+                authState = authState,
+                connectionStatus = connectionStatus,
+                isBusy = isBusy,
+                onSaveCredentials = viewModel::saveApiCredentials,
+                onSubmitPhone = viewModel::submitPhoneNumber,
+                onSubmitEmail = viewModel::submitEmailAddress,
+                onSubmitEmailCode = viewModel::submitEmailCode,
+                onSubmitCode = viewModel::submitAuthCode,
+                onSubmitPassword = viewModel::submitPassword,
+                onLogOut = viewModel::logOut,
+                onRetryInit = viewModel::retryInitialize
+            )
+        }
+
+        item {
+            ControlsCard(
+                settings = settings,
+                hasMediaAccess = mediaAccess != MediaAccessStatus.DENIED,
+                isBusy = isBusy,
+                hasFailed = queueCounts.failed > 0,
+                onSelectNetworkMode = viewModel::setNetworkMode,
+                onTogglePause = { viewModel.setPaused(!settings.isPaused) },
+                onScanAndBackupNow = viewModel::scanAndBackupNow,
+                onRetryFailed = viewModel::retryFailed
+            )
+        }
+
+        item {
+            QueueSummaryCard(
+                counts = queueCounts,
+                settings = settings
+            )
+        }
+
+        if (recentUploads.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Aktivitas Antrean Terbaru",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+            items(recentUploads, key = { it.id }) { item ->
+                UploadItemRow(item)
+            }
+        }
+
+        item {
+            BackgroundLimitationCard()
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun MessageCard(message: String, onDismiss: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onDismiss) {
+                Text("Tutup")
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionCard(
+    mediaAccess: MediaAccessStatus,
+    notificationGranted: Boolean,
+    onRequestMedia: () -> Unit,
+    onRequestNotification: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Izin Media & Notifikasi",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium
+            )
+            val mediaLabel = when (mediaAccess) {
+                MediaAccessStatus.FULL_GRANTED -> "Izin media: diberikan (semua foto & video)"
+                MediaAccessStatus.PARTIAL_SELECTED -> "Izin media: akses foto/video terpilih (Android 14+)"
+                MediaAccessStatus.DENIED -> "Izin media: belum diberikan"
+            }
+            Text(mediaLabel, style = MaterialTheme.typography.bodyMedium)
+            if (mediaAccess != MediaAccessStatus.FULL_GRANTED) {
+                Button(onClick = onRequestMedia) {
+                    Text(
+                        if (mediaAccess == MediaAccessStatus.PARTIAL_SELECTED) {
+                            "Ubah / Perluas Akses Gallery"
+                        } else {
+                            "Izinkan akses Gallery"
+                        }
+                    )
+                }
+            }
+            if (!notificationGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                OutlinedButton(onClick = onRequestNotification) {
+                    Text("Izinkan notifikasi upload")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuthCard(
+    authState: TdAuthState,
+    connectionStatus: TdConnectionStatus,
+    isBusy: Boolean,
+    onSaveCredentials: (String, String) -> Unit,
+    onSubmitPhone: (String) -> Unit,
+    onSubmitEmail: (String) -> Unit,
+    onSubmitEmailCode: (String) -> Unit,
+    onSubmitCode: (String) -> Unit,
+    onSubmitPassword: (String) -> Unit,
+    onLogOut: () -> Unit,
+    onRetryInit: () -> Unit
+) {
+    var apiIdInput by rememberSaveable { mutableStateOf("") }
+    var apiHashInput by rememberSaveable { mutableStateOf("") }
+    var phoneInput by rememberSaveable { mutableStateOf("") }
+    var emailInput by rememberSaveable { mutableStateOf("") }
+    var emailCodeInput by rememberSaveable { mutableStateOf("") }
+    var codeInput by rememberSaveable { mutableStateOf("") }
+    var passwordInput by rememberSaveable { mutableStateOf("") }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Akun Telegram (TDLib)",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium
+            )
+
+            // Status koneksi jaringan hanya sebagai info tambahan; status Terhubung/Siap
+            // hanya ditampilkan saat TDLib mencapai AuthorizationStateReady.
+            val statusText = when (authState) {
+                is TdAuthState.Initializing -> "Status: menginisialisasi TDLib..."
+                is TdAuthState.WaitingCredentials -> "Status: menunggu konfigurasi API ID & API Hash lokal"
+                is TdAuthState.WaitingParameters -> "Status: mengirim parameter TDLib terenkripsi..."
+                is TdAuthState.WaitingPhoneNumber -> "Status: belum login (menunggu nomor telepon)"
+                is TdAuthState.WaitingEmailAddress -> "Status: menunggu alamat email verifikasi"
+                is TdAuthState.WaitingEmailCode -> "Status: menunggu kode verifikasi email"
+                is TdAuthState.WaitingCode -> "Status: menunggu kode login Telegram"
+                is TdAuthState.WaitingPassword -> "Status: menunggu password 2FA"
+                is TdAuthState.WaitingRegistrationUnsupported -> "Status: registrasi akun baru tidak didukung di aplikasi ini"
+                is TdAuthState.Ready -> "Status: Ready (terautentikasi di Telegram)"
+                is TdAuthState.LoggingOut -> "Status: sedang logout..."
+                is TdAuthState.Closing -> "Status: menutup sesi TDLib..."
+                is TdAuthState.Closed -> "Status: sesi tertutup"
+                is TdAuthState.Error -> "Status: gagal (${authState.message})"
+            }
+            Text(statusText, style = MaterialTheme.typography.bodyMedium)
+
+            if (authState is TdAuthState.Ready) {
+                val netLabel = when (connectionStatus) {
+                    TdConnectionStatus.Ready -> "Jaringan TDLib: siap"
+                    TdConnectionStatus.Connecting -> "Jaringan TDLib: menghubungkan..."
+                    TdConnectionStatus.Updating -> "Jaringan TDLib: menyinkronkan..."
+                    TdConnectionStatus.WaitingForNetwork -> "Jaringan TDLib: menunggu koneksi internet"
+                    TdConnectionStatus.Unknown -> "Jaringan TDLib: memeriksa..."
+                }
+                Text(
+                    text = netLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (isBusy) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Text("Memproses...", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+
+            when (authState) {
+                is TdAuthState.WaitingCredentials -> {
+                    Text(
+                        text = "Masukkan API ID dan API Hash pribadi dari my.telegram.org. Disimpan terenkripsi di perangkat menggunakan Android Keystore (tidak pernah di-commit).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = apiIdInput,
+                        onValueChange = { apiIdInput = it.filter(Char::isDigit) },
+                        label = { Text("API ID") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = apiHashInput,
+                        onValueChange = { apiHashInput = it },
+                        label = { Text("API Hash") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        enabled = !isBusy,
+                        onClick = {
+                            onSaveCredentials(apiIdInput, apiHashInput)
+                            apiHashInput = ""
+                        }
+                    ) {
+                        Text("Simpan & Mulai TDLib")
+                    }
+                }
+
+                is TdAuthState.WaitingPhoneNumber -> {
+                    OutlinedTextField(
+                        value = phoneInput,
+                        onValueChange = { phoneInput = it },
+                        label = { Text("Nomor telepon (+62812...)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        enabled = !isBusy,
+                        onClick = { onSubmitPhone(phoneInput) }
+                    ) {
+                        Text("Kirim Kode Login")
+                    }
+                }
+
+                is TdAuthState.WaitingEmailAddress -> {
+                    OutlinedTextField(
+                        value = emailInput,
+                        onValueChange = { emailInput = it },
+                        label = { Text("Alamat email verifikasi") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        enabled = !isBusy,
+                        onClick = { onSubmitEmail(emailInput) }
+                    ) {
+                        Text("Kirim Kode Email")
+                    }
+                }
+
+                is TdAuthState.WaitingEmailCode -> {
+                    if (authState.emailPattern.isNotBlank()) {
+                        Text(
+                            text = "Kode dikirim ke: ${authState.emailPattern}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    OutlinedTextField(
+                        value = emailCodeInput,
+                        onValueChange = { emailCodeInput = it.filter(Char::isDigit) },
+                        label = { Text("Kode verifikasi email") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        enabled = !isBusy,
+                        onClick = {
+                            onSubmitEmailCode(emailCodeInput)
+                            emailCodeInput = ""
+                        }
+                    ) {
+                        Text("Verifikasi Email")
+                    }
+                }
+
+                is TdAuthState.WaitingCode -> {
+                    if (authState.phoneNumberHint.isNotBlank()) {
+                        Text(
+                            text = "Kode dikirim ke: ${authState.phoneNumberHint}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    OutlinedTextField(
+                        value = codeInput,
+                        onValueChange = { codeInput = it.filter(Char::isDigit) },
+                        label = { Text("Kode login Telegram") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        enabled = !isBusy,
+                        onClick = {
+                            onSubmitCode(codeInput)
+                            codeInput = ""
+                        }
+                    ) {
+                        Text("Verifikasi Kode")
+                    }
+                }
+
+                is TdAuthState.WaitingPassword -> {
+                    if (authState.passwordHint.isNotBlank()) {
+                        Text(
+                            text = "Petunjuk password: ${authState.passwordHint}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it },
+                        label = { Text("Password 2FA Telegram") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        enabled = !isBusy,
+                        onClick = {
+                            onSubmitPassword(passwordInput)
+                            passwordInput = ""
+                        }
+                    ) {
+                        Text("Masuk")
+                    }
+                }
+
+                is TdAuthState.Ready -> {
+                    val account = authState.account
+                    if (account != null) {
+                        Text(
+                            text = "Akun: ${account.displayName}" +
+                                (account.username?.let { " (@$it)" } ?: ""),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "ID Pengguna: ${account.userId} · Saved Messages siap (chat ID ditemukan dari akun aktif)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "Memuat identitas akun dan chat Saved Messages...",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    OutlinedButton(enabled = !isBusy, onClick = onLogOut) {
+                        Text("Logout Akun Telegram")
+                    }
+                }
+
+                is TdAuthState.Error -> {
+                    OutlinedButton(onClick = onRetryInit) {
+                        Text("Coba Inisialisasi Ulang")
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControlsCard(
+    settings: BackupSettings,
+    hasMediaAccess: Boolean,
+    isBusy: Boolean,
+    hasFailed: Boolean,
+    onSelectNetworkMode: (BackupNetworkMode) -> Unit,
+    onTogglePause: () -> Unit,
+    onScanAndBackupNow: () -> Unit,
+    onRetryFailed: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Pengaturan Backup",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = settings.networkMode == BackupNetworkMode.WIFI_ONLY,
+                    onClick = { onSelectNetworkMode(BackupNetworkMode.WIFI_ONLY) },
+                    label = { Text("Wi-Fi saja") }
+                )
+                FilterChip(
+                    selected = settings.networkMode == BackupNetworkMode.WIFI_AND_MOBILE,
+                    onClick = { onSelectNetworkMode(BackupNetworkMode.WIFI_AND_MOBILE) },
+                    label = { Text("Wi-Fi + Seluler") }
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    enabled = hasMediaAccess && !isBusy,
+                    onClick = onScanAndBackupNow
+                ) {
+                    Text("Scan & Backup")
+                }
+                OutlinedButton(onClick = onTogglePause) {
+                    Text(if (settings.isPaused) "Lanjutkan" else "Jeda")
+                }
+            }
+            if (hasFailed) {
+                TextButton(onClick = onRetryFailed) {
+                    Text("Ulangi item yang gagal")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueueSummaryCard(counts: QueueCounts, settings: BackupSettings) {
+    val dateFormat = remember { SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()) }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Status Antrean Upload",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                CountColumn("Menunggu", counts.pending)
+                CountColumn("Unggah", counts.uploading)
+                CountColumn("Terkirim", counts.uploaded)
+                CountColumn("Gagal", counts.failed)
+            }
+            HorizontalDivider()
+            val scanInfo = if (settings.lastScanAtMillis > 0L) {
+                "Pemindaian terakhir: ${dateFormat.format(Date(settings.lastScanAtMillis))} · ${settings.lastScanFoundCount} media terbaca"
+            } else {
+                "Belum ada pemindaian yang tercatat."
+            }
+            Text(
+                text = scanInfo,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = if (settings.isPaused) "Penjadwalan: dijeda" else "Penjadwalan: aktif (WorkManager)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
 }
 
 @Composable
-private fun BackupHome(
-    mediaPermissionGranted: Boolean,
-    onRequestPermission: () -> Unit = {}
-) {
-    MaterialTheme {
-        Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("Telegram Auto Backup", style = MaterialTheme.typography.headlineMedium)
-            Text("Tujuan: Telegram Saved Messages")
-            Text("Cakupan: semua foto dan video yang dapat dibaca dari Gallery")
-            Text(if (mediaPermissionGranted) "Izin media: diberikan" else "Izin media: belum diberikan")
-            if (!mediaPermissionGranted) {
-                Button(onClick = onRequestPermission) { Text("Izinkan akses Gallery") }
+private fun CountColumn(label: String, value: Int) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = value.toString(),
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.SemiBold
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun UploadItemRow(item: UploadQueueEntity) {
+    val statusLabel = when (item.status) {
+        UploadStatus.PENDING.name -> "Menunggu"
+        UploadStatus.UPLOADING.name -> "Mengunggah"
+        UploadStatus.UPLOADED.name -> "Terkirim"
+        UploadStatus.FAILED.name -> "Gagal (percobaan ${item.retryCount})"
+        UploadStatus.SKIPPED.name -> "Dilewati"
+        else -> item.status
+    }
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = item.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${item.mediaKind} · $statusLabel · ${formatBytes(item.sizeBytes)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (item.status == UploadStatus.UPLOADING.name && item.sizeBytes > 0L) {
+                val fraction = (item.uploadedBytes.toFloat() / item.sizeBytes.toFloat())
+                    .coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
-            Text("Status: fondasi aplikasi. Upload Telegram belum aktif.")
-            Text("Langkah berikutnya: integrasi TDLib, antrean upload, dan pengaturan backup.")
+            if (!item.lastError.isNullOrBlank()) {
+                Text(
+                    text = item.lastError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun BackgroundLimitationCard() {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "Catatan Latar Belakang (Android & HyperOS)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = "Android Doze dan penghemat baterai vendor (termasuk Xiaomi HyperOS) dapat menunda atau menghentikan pekerjaan latar belakang. Backup instan tidak selalu dijamin; untuk hasil lebih stabil, atur mode baterai aplikasi ke Tanpa Pembatasan dan aktifkan Autostart bila tersedia.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    return when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(Locale.getDefault(), "%.1f KB", bytes / 1024.0)
+        else -> String.format(Locale.getDefault(), "%.1f MB", bytes / (1024.0 * 1024.0))
     }
 }
