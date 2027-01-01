@@ -115,6 +115,8 @@ jobs:
           fi
           DECODED_BYTES="$(wc -c < "$KEYSTORE_FILE" | tr -d '[:space:]')"
           echo "[1/4] OK: File keystore hasil decode tidak kosong ($DECODED_BYTES bytes)."
+          echo "Decoded keystore SHA-256:"
+          sha256sum "$KEYSTORE_FILE"
 
           # 2. Pastikan keystore dapat dibuka dengan password (tanpa filter alias dulu)
           list_rc=0
