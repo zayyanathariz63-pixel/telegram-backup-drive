@@ -410,12 +410,20 @@ test('Universal File Backup invariants cover MediaStore Files, SAF, TDLib Docume
 
   const manifest = byPath('app/src/main/AndroidManifest.xml');
   assert.ok(manifest.includes('android.permission.READ_MEDIA_AUDIO'));
-  assert.ok(!manifest.includes('MANAGE_EXTERNAL_STORAGE'), 'Must remain compliant with Android Scoped Storage');
+  assert.ok(manifest.includes('android.permission.MANAGE_EXTERNAL_STORAGE'), 'Must declare optional All Files Access for automatic non-media backup');
+
+  const permissionHelper = byPath('app/src/main/java/id/tmpa/telegramautobackup/MediaPermissionHelper.kt');
+  assert.ok(permissionHelper.includes('fun hasAllFilesAccess('));
+  assert.ok(permissionHelper.includes('Environment.isExternalStorageManager()'));
+  assert.ok(permissionHelper.includes('ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION'));
+  assert.ok(permissionHelper.includes('ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION'));
 
   const classifier = byPath('app/src/main/java/id/tmpa/telegramautobackup/domain/UniversalFileClassifier.kt');
   for (const ext of ['pdf', 'docx', 'pptx', 'xlsx', 'zip', 'rar', '7z', 'mp3', 'wav', 'flac', 'apk', 'aab', 'json', 'xml', 'html', 'css', 'js', 'sql', 'heic', 'gif', 'mkv', 'avi', 'webm']) {
     assert.ok(classifier.includes(`"${ext}"`), `Missing extension mapping: ${ext}`);
   }
+  assert.ok(classifier.includes('SOURCE_ALL_FILES'));
+  assert.ok(classifier.includes('normalizeRelativeSignature('));
   assert.ok(classifier.includes('sanitizeStagingFileName('));
   assert.ok(classifier.includes('useLegacyMediaStoreFormula'));
   assert.ok(classifier.includes('isLikelyUnsupportedTelegramFormatError('));
@@ -428,6 +436,13 @@ test('Universal File Backup invariants cover MediaStore Files, SAF, TDLib Docume
   const scanner = byPath('app/src/main/java/id/tmpa/telegramautobackup/MediaScanner.kt');
   assert.ok(scanner.includes('MediaStore.Audio.Media.EXTERNAL_CONTENT_URI'));
   assert.ok(scanner.includes('MediaStore.Files.getContentUri("external")'));
+  assert.ok(scanner.includes('SharedStorageFileScanner.scanSharedStorage('));
+
+  const sharedScanner = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/SharedStorageFileScanner.kt');
+  assert.ok(sharedScanner.includes('SOURCE_ALL_FILES'));
+  assert.ok(sharedScanner.includes('alreadySeenSignatures'));
+  assert.ok(sharedScanner.includes('isIrrelevantOrTempPath('));
+  assert.ok(sharedScanner.includes('canonicalPath'));
 
   const safScanner = byPath('app/src/main/java/id/tmpa/telegramautobackup/data/SafFileScanner.kt');
   assert.ok(safScanner.includes('DocumentsContract.buildChildDocumentsUriUsingTree'));
@@ -442,6 +457,7 @@ test('Universal File Backup invariants cover MediaStore Files, SAF, TDLib Docume
 
   const helper = byPath('app/src/main/java/id/tmpa/telegramautobackup/tdlib/MediaUploadFileHelper.kt');
   assert.ok(helper.includes('sanitizeStagingFileName(displayName)'));
+  assert.ok(helper.includes('uri.scheme.equals("file"'));
 
   const worker = byPath('app/src/main/java/id/tmpa/telegramautobackup/work/MediaBackupWorker.kt');
   assert.ok(worker.includes('chooseUploadRoute('));
@@ -452,10 +468,14 @@ test('Universal File Backup invariants cover MediaStore Files, SAF, TDLib Docume
   assert.ok(mainActivity.includes('ActivityResultContracts.OpenDocumentTree()'));
   assert.ok(mainActivity.includes('ActivityResultContracts.OpenMultipleDocuments()'));
   assert.ok(mainActivity.includes('arrayOf("*/*")'));
+  assert.ok(mainActivity.includes('Izinkan Akses Semua File'));
+  assert.ok(mainActivity.includes('allFilesSettingsLauncher'));
 
   const universalTest = byPath('app/src/test/java/id/tmpa/telegramautobackup/UniversalFileBackupTest.kt');
   assert.ok(universalTest.includes('classifiesAllRequiredFormatsAndRoutesCorrectly'));
   assert.ok(universalTest.includes('handlesFilesWithoutExtensionAndPreservesOriginalName'));
   assert.ok(universalTest.includes('deduplicationDistinguishesSameNameWithDifferentSizesAndPreservesLegacyFormula'));
+  assert.ok(universalTest.includes('normalizesSignaturesAcrossMediaStoreAndAllFilesScanner'));
+  assert.ok(universalTest.includes('allFilesSourceRoutesImagesAsDocumentToPreserveOriginalFile'));
 });
 

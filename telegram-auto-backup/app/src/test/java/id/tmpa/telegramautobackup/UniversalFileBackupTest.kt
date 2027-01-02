@@ -216,4 +216,32 @@ class UniversalFileBackupTest {
         assertFalse(UniversalFileClassifier.isLikelyUnsupportedTelegramFormatError(420, "FLOOD_WAIT_30"))
         assertFalse(UniversalFileClassifier.isLikelyUnsupportedTelegramFormatError(500, "Network unreachable"))
     }
+
+    @Test
+    fun normalizesSignaturesAcrossMediaStoreAndAllFilesScanner() {
+        val fromMediaStore = UniversalFileClassifier.normalizeRelativeSignature(
+            relativePath = "DCIM/Camera/",
+            displayName = "IMG_001.JPG",
+            sizeBytes = 2048L
+        )
+        val fromFileSystem = UniversalFileClassifier.normalizeRelativeSignature(
+            relativePath = "dcim\\camera",
+            displayName = "img_001.jpg",
+            sizeBytes = 2048L
+        )
+        assertEquals(fromMediaStore, fromFileSystem)
+    }
+
+    @Test
+    fun allFilesSourceRoutesImagesAsDocumentToPreserveOriginalFile() {
+        assertEquals(
+            FileUploadRoute.DOCUMENT,
+            UniversalFileClassifier.chooseUploadRoute(
+                mediaKind = MediaKind.PHOTO.name,
+                displayName = "scan.jpg",
+                rawMimeType = "image/jpeg",
+                sourceType = UniversalFileClassifier.SOURCE_ALL_FILES
+            )
+        )
+    }
 }

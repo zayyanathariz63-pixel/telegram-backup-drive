@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import id.tmpa.telegramautobackup.data.SharedStorageFileScanner
 import id.tmpa.telegramautobackup.data.db.MediaKind
 import id.tmpa.telegramautobackup.domain.UniversalFileClassifier
 
@@ -21,7 +22,7 @@ import id.tmpa.telegramautobackup.domain.UniversalFileClassifier
  */
 class MediaScanner(private val resolver: ContentResolver) {
 
-    fun scanAll(): List<MediaItem> {
+    fun scanAll(includeAllFilesStorage: Boolean = false): List<MediaItem> {
         val results = mutableListOf<MediaItem>()
         val seenSignatures = mutableSetOf<String>()
 
@@ -57,6 +58,13 @@ class MediaScanner(private val resolver: ContentResolver) {
             seenSignatures = seenSignatures,
             output = results
         )
+        if (includeAllFilesStorage) {
+            // Jalankan SETELAH MediaStore agar foto/video lama tetap memakai URI & dedupKey MediaStore,
+            // sementara PDF/DOCX/PPTX/XLSX/ZIP/APK/JSON/dll. di luar cakupan Scoped Storage tetap terindeks.
+            results += SharedStorageFileScanner.scanSharedStorage(
+                alreadySeenSignatures = seenSignatures
+            )
+        }
 
         return results.sortedBy { it.dateAddedSeconds }
     }
@@ -136,7 +144,11 @@ class MediaScanner(private val resolver: ContentResolver) {
                     val resolvedMime = UniversalFileClassifier.inferMimeType(displayName, rawMime)
                     val dateAdded = cursor.getLong(dateAddedCol)
                     val dateModified = if (dateModCol >= 0) cursor.getLong(dateModCol) else 0L
-                    val signature = "$relPath|$displayName|$sizeBytes"
+                    val signature = UniversalFileClassifier.normalizeRelativeSignature(
+                        relativePath = relPath,
+                        displayName = displayName,
+                        sizeBytes = sizeBytes
+                    )
                     seenSignatures.add(signature)
 
                     output += MediaItem(
@@ -235,7 +247,11 @@ class MediaScanner(private val resolver: ContentResolver) {
                         continue
                     }
 
-                    val signature = "$relPath|$finalName|$sizeBytes"
+                    val signature = UniversalFileClassifier.normalizeRelativeSignature(
+                        relativePath = relPath,
+                        displayName = finalName,
+                        sizeBytes = sizeBytes
+                    )
                     if (!seenSignatures.add(signature)) continue
 
                     val id = cursor.getLong(idCol)

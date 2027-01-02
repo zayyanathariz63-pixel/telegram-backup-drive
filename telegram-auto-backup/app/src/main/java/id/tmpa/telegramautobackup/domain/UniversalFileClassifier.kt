@@ -17,6 +17,8 @@ object UniversalFileClassifier {
 
     const val SOURCE_MEDIA_STORE = "MEDIA_STORE"
     const val SOURCE_SAF = "SAF"
+    const val SOURCE_ALL_FILES = "ALL_FILES"
+    const val SOURCE_ALL_FILES = "ALL_FILES"
 
     const val DEFAULT_GENERIC_MIME = "application/octet-stream"
 
@@ -225,6 +227,34 @@ object UniversalFileClassifier {
 
         val normalizedPath = "/${relativePathOrFullPath.replace('\\', '/').trim('/').lowercase()}/"
         return IGNORED_PATH_SEGMENTS.any { normalizedPath.contains(it) }
+    }
+
+    /**
+     * Tanda tangan normalisasi untuk mencegah duplikasi antara MediaStore dan pemindaian
+     * langsung Akses Semua File (sehingga item foto/video lama tetap memakai dedupKey MediaStore).
+     */
+    fun normalizeRelativeSignature(
+        relativePath: String,
+        displayName: String,
+        sizeBytes: Long
+    ): String {
+        val cleanRel = relativePath.replace('\\', '/').trim().trim('/').lowercase()
+        val cleanName = displayName.trim().lowercase()
+        return "$cleanRel|$cleanName|$sizeBytes"
+    }
+
+    /**
+     * Tanda tangan normalisasi untuk mencegah duplikasi antara MediaStore dan pemindaian
+     * langsung Akses Semua File (sehingga item foto/video lama tetap memakai dedupKey MediaStore).
+     */
+    fun normalizeRelativeSignature(
+        relativePath: String,
+        displayName: String,
+        sizeBytes: Long
+    ): String {
+        val cleanRel = relativePath.replace('\\', '/').trim().trim('/').lowercase()
+        val cleanName = displayName.trim().lowercase()
+        return "$cleanRel|$cleanName|$sizeBytes"
     }
 
     /**

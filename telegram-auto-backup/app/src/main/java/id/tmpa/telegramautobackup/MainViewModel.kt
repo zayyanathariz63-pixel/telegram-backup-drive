@@ -62,6 +62,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val mediaAccessStatus: StateFlow<MediaAccessStatus> = _mediaAccessStatus.asStateFlow()
 
+    private val _allFilesAccessGranted = MutableStateFlow(
+        MediaPermissionHelper.hasAllFilesAccess(app)
+    )
+    val allFilesAccessGranted: StateFlow<Boolean> = _allFilesAccessGranted.asStateFlow()
+
+    private val _allFilesAccessGranted = MutableStateFlow(
+        MediaPermissionHelper.hasAllFilesAccess(app)
+    )
+    val allFilesAccessGranted: StateFlow<Boolean> = _allFilesAccessGranted.asStateFlow()
+
     private val _actionMessage = MutableStateFlow<String?>(null)
     val actionMessage: StateFlow<String?> = _actionMessage.asStateFlow()
 
@@ -251,8 +261,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshPermissions() {
         val status = MediaPermissionHelper.getMediaAccessStatus(app)
+        val allFiles = MediaPermissionHelper.hasAllFilesAccess(app)
         _mediaAccessStatus.value = status
-        if (status != MediaAccessStatus.DENIED) {
+        _allFilesAccessGranted.value = allFiles
+        if (status != MediaAccessStatus.DENIED || allFiles) {
             app.galleryContentObserver.registerIfPermitted()
         }
     }
@@ -404,10 +416,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     ""
                 }
-                val safSuffix = if (outcome.safItemsFound > 0) {
-                    " (${outcome.safItemsFound} dari SAF)"
-                } else {
-                    ""
+                val safSuffix = when {
+                    outcome.allFilesItemsFound > 0 && outcome.safItemsFound > 0 ->
+                        " (${outcome.allFilesItemsFound} Akses Semua File, ${outcome.safItemsFound} SAF)"
+                    outcome.allFilesItemsFound > 0 ->
+                        " (${outcome.allFilesItemsFound} dari Akses Semua File)"
+                    outcome.safItemsFound > 0 ->
+                        " (${outcome.safItemsFound} dari SAF)"
+                    else -> ""
                 }
                 _actionMessage.value = when {
                     currentSettings.isPaused ->

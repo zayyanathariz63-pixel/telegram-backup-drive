@@ -6,7 +6,6 @@ import androidx.room.withTransaction
 import id.tmpa.telegramautobackup.MediaPermissionHelper
 import id.tmpa.telegramautobackup.MediaScanner
 import id.tmpa.telegramautobackup.data.db.AppDatabase
-import id.tmpa.telegramautobackup.data.db.MediaKind
 import id.tmpa.telegramautobackup.data.db.RecoveryReferenceEntity
 import id.tmpa.telegramautobackup.data.db.UploadQueueEntity
 import id.tmpa.telegramautobackup.data.db.UploadStatus
@@ -82,9 +81,11 @@ class RecoveryCenterManager(
         }
 
         val localItems = try {
-            MediaScanner(context.contentResolver).scanAll()
+            MediaScanner(context.contentResolver).scanAll(
+                includeAllFilesStorage = MediaPermissionHelper.hasAllFilesAccess(context)
+            )
         } catch (_: SecurityException) {
-            throw IllegalStateException("Izin akses Gallery dicabut saat memindai media lokal.")
+            throw IllegalStateException("Izin akses penyimpanan dicabut saat memindai file lokal.")
         }
 
         val snapshots = localItems.map { item ->
@@ -93,7 +94,7 @@ class RecoveryCenterManager(
                 contentUri = item.uri.toString(),
                 displayName = item.displayName,
                 mimeType = item.mimeType,
-                mediaKind = if (item.isVideo) MediaKind.VIDEO.name else MediaKind.PHOTO.name,
+                mediaKind = item.mediaKind,
                 sizeBytes = item.sizeBytes,
                 dateAddedSeconds = item.dateAddedSeconds,
                 width = item.width,

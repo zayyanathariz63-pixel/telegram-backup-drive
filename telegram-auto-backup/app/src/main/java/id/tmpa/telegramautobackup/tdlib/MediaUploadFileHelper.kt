@@ -41,8 +41,17 @@ object MediaUploadFileHelper {
         val target = File(itemDir, preservedName)
 
         try {
-            val inputStream = context.contentResolver.openInputStream(uri)
-                ?: throw FileNotFoundException("Tidak dapat membuka file: $displayName")
+            val inputStream = if (uri.scheme.equals("file", ignoreCase = true)) {
+                val filePath = uri.path ?: throw FileNotFoundException("Path file tidak valid: $displayName")
+                val localFile = File(filePath)
+                if (!localFile.exists() || !localFile.isFile) {
+                    throw FileNotFoundException("File tidak ditemukan: $displayName")
+                }
+                localFile.inputStream()
+            } else {
+                context.contentResolver.openInputStream(uri)
+                    ?: throw FileNotFoundException("Tidak dapat membuka file: $displayName")
+            }
             inputStream.use { input ->
                 target.outputStream().use { output ->
                     input.copyTo(output, bufferSize = 64 * 1024)

@@ -15,6 +15,7 @@ import id.tmpa.telegramautobackup.data.recovery.RecoveryMatchPlanner
 import id.tmpa.telegramautobackup.data.recovery.RecoveryReferenceStatus
 import id.tmpa.telegramautobackup.data.recovery.RecoverySourceList
 import id.tmpa.telegramautobackup.data.settings.BackupSettingsRepository
+import id.tmpa.telegramautobackup.domain.UniversalFileClassifier
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -25,7 +26,8 @@ data class ScanOutcome(
     val scannedAtMillis: Long,
     val referenceExactMatches: Int = 0,
     val referenceNeedsReviewMatches: Int = 0,
-    val safItemsFound: Int = 0
+    val safItemsFound: Int = 0,
+    val allFilesItemsFound: Int = 0
 )
 
 /**
@@ -61,13 +63,16 @@ class MediaScanRepository(
 
         val combined = LinkedHashMap<String, MediaItem>()
 
-        // 1. Pindai seluruh koleksi MediaStore (Images, Video, Audio, Files).
-        if (hasMediaPermission) {
+        // 1. Pindai seluruh koleksi MediaStore (Images, Video, Audio, Files) + penyimpanan bersama bila Akses Semua File aktif.
+        val allFilesGranted = MediaPermissionHelper.hasAllFilesAccess(context)
+        var allFilesFound = 0
+        if (hasMediaPermission || allFilesGranted) {
             val mediaStoreItems = try {
-                MediaScanner(context.contentResolver).scanAll()
+                MediaScanner(context.contentResolver).scanAll(includeAllFilesStorage = allFilesGranted)
             } catch (_: SecurityException) {
                 emptyList()
             }
+            allFilesFound = mediaStoreItems.count { it.sourceType == UniversalFileClassifier.SOURCE_ALL_FILES }
             mediaStoreItems.forEach { item ->
                 combined.putIfAbsent(item.computeDedupKey(), item)
             }
@@ -172,7 +177,8 @@ class MediaScanRepository(
             scannedAtMillis = now,
             referenceExactMatches = refSummary?.exactMatchesCount ?: 0,
             referenceNeedsReviewMatches = refSummary?.needsReviewMatchesCount ?: 0,
-            safItemsFound = safFound
+            safItemsFound = safFound,
+            allFilesItemsFound = allFilesFound
         )
     }
 

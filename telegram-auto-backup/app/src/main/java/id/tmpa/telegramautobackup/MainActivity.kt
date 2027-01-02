@@ -59,6 +59,7 @@ import id.tmpa.telegramautobackup.data.db.UploadStatus
 import id.tmpa.telegramautobackup.data.settings.BackupNetworkMode
 import id.tmpa.telegramautobackup.data.settings.BackupSettings
 import id.tmpa.telegramautobackup.domain.ActiveUploadProgress
+import id.tmpa.telegramautobackup.domain.UniversalFileClassifier
 import id.tmpa.telegramautobackup.tdlib.TdAuthState
 import id.tmpa.telegramautobackup.tdlib.TdConnectionStatus
 import id.tmpa.telegramautobackup.work.MediaBackupWorker
@@ -92,6 +93,7 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
     val recentUploads by viewModel.recentUploads.collectAsStateWithLifecycle()
     val activeUploads by viewModel.activeUploads.collectAsStateWithLifecycle()
     val mediaAccess by viewModel.mediaAccessStatus.collectAsStateWithLifecycle()
+    val allFilesGranted by viewModel.allFilesAccessGranted.collectAsStateWithLifecycle()
     val actionMessage by viewModel.actionMessage.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val estimatedBackupBytes by viewModel.estimatedBackupBytes.collectAsStateWithLifecycle()
@@ -162,6 +164,13 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
         contract = ActivityResultContracts.RequestPermission()
     ) { }
 
+    val allFilesSettingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.refreshPermissions()
+        viewModel.onAppResumed()
+    }
+
     val notificationGranted = MediaPermissionHelper.isNotificationPermissionGranted(context)
 
     LazyColumn(
@@ -196,9 +205,23 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
         item {
             PermissionCard(
                 mediaAccess = mediaAccess,
+                allFilesGranted = allFilesGranted,
                 notificationGranted = notificationGranted,
                 onRequestMedia = {
                     mediaPermissionLauncher.launch(MediaPermissionHelper.requiredMediaPermissions())
+                },
+                onRequestAllFiles = {
+                    runCatching {
+                        allFilesSettingsLauncher.launch(
+                            MediaPermissionHelper.buildAllFilesAccessIntent(context)
+                        )
+                    }.onFailure {
+                        runCatching {
+                            allFilesSettingsLauncher.launch(
+                                MediaPermissionHelper.buildAllFilesAccessFallbackIntent()
+                            )
+                        }
+                    }
                 },
                 onRequestNotification = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -227,7 +250,7 @@ private fun BackupHomeScreen(viewModel: MainViewModel = viewModel()) {
         item {
             ControlsCard(
                 settings = settings,
-                hasMediaAccess = mediaAccess != MediaAccessStatus.DENIED,
+                hasMediaAccess = mediaAccess != MediaAccessStatus.DENIED || allFilesGranted,
                 isBusy = isBusy,
                 hasFailed = queueCounts.failed > 0 || queueCounts.retry > 0,
                 onSelectNetworkMode = viewModel::setNetworkMode,
@@ -327,8 +350,10 @@ private fun MessageCard(message: String, onDismiss: () -> Unit) {
 @Composable
 private fun PermissionCard(
     mediaAccess: MediaAccessStatus,
+    allFilesGranted: Boolean,
     notificationGranted: Boolean,
     onRequestMedia: () -> Unit,
+    onRequestAllFiles: () -> Unit,
     onRequestNotification: () -> Unit
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -337,18 +362,18 @@ private fun PermissionCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "Izin Media & Notifikasi",
+                text = "Izin Media, Semua File & Notifikasi",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium
             )
             val mediaLabel = when (mediaAccess) {
-                MediaAccessStatus.FULL_GRANTED -> "Izin media: diberikan (foto, video, audio)"
-                MediaAccessStatus.PARTIAL_SELECTED -> "Izin media: sebagian diberikan (Android 13+/14+)"
-                MediaAccessStatus.DENIED -> "Izin media: belum diberikan (folder/file SAF tetap dapat digunakan)"
+                MediaAccessStatus.FULL_GRANTED -> "Izin media (Foto, Video, Audio): diberikan"
+                MediaAccessStatus.PARTIAL_SELECTED -> "Izin media (Foto, Video, Audio): sebagian diberikan"
+                MediaAccessStatus.DENIED -> "Izin media (Foto, Video, Audio): belum diberikan"
             }
             Text(mediaLabel, style = MaterialTheme.typography.bodyMedium)
             if (mediaAccess != MediaAccessStatus.FULL_GRANTED) {
-                Button(onClick = onRequestMedia) {
+                OutlinedButton(onClick = onRequestMedia) {
                     Text(
                         if (mediaAccess == MediaAccessStatus.PARTIAL_SELECTED) {
                             "Ubah / Perluas Akses Media"
@@ -358,7 +383,41 @@ private fun PermissionCard(
                     )
                 }
             }
+
+            HorizontalDivider()
+
+            val allFilesLabel = if (allFilesGranted) {
+                "Akses Semua File (PDF, DOCX, ZIP, APK, JSON, dll.): diberikan"
+            } else {
+                "Akses Semua File (PDF, DOCX, ZIP, APK, JSON, dll.): belum diberikan"
+            }
+            Text(
+                text = allFilesLabel,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (allFilesGranted) FontWeight.Normal else FontWeight.Medium,
+                color = if (allFilesGranted) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                }
+            )
+            Text(
+                text = "Android 13+/14+/15 tidak menyediakan dialog izin terpisah untuk dokumen/ZIP/APK. Aktifkan \"Akses ke semua file\" agar aplikasi dapat memindai semua format secara otomatis, atau gunakan tombol SAF di bawah.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (!allFilesGranted) {
+                Button(onClick = onRequestAllFiles) {
+                    Text("Izinkan Akses Semua File")
+                }
+            } else {
+                OutlinedButton(onClick = onRequestAllFiles) {
+                    Text("Atur Akses Semua File")
+                }
+            }
+
             if (!notificationGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                HorizontalDivider()
                 OutlinedButton(onClick = onRequestNotification) {
                     Text("Izinkan notifikasi upload")
                 }
@@ -681,7 +740,7 @@ private fun ControlsCard(
             }
             HorizontalDivider()
             Text(
-                text = "Backup Semua Jenis File (SAF): PDF, DOCX, PPTX, XLSX, ZIP, APK, Audio, JSON, & lainnya.",
+                text = "Alternatif manual (SAF): pilih folder atau file PDF, DOCX, PPTX, XLSX, ZIP, APK, Audio, JSON, & lainnya tanpa mengaktifkan Akses Semua File.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -950,7 +1009,11 @@ private fun UploadItemRow(item: UploadQueueEntity) {
                 overflow = TextOverflow.Ellipsis
             )
             val extSuffix = item.fileExtension.takeIf { it.isNotBlank() }?.let { " (.$it)" }.orEmpty()
-            val sourceLabel = if (item.sourceType == "SAF") "SAF" else "MediaStore"
+            val sourceLabel = when (item.sourceType) {
+                UniversalFileClassifier.SOURCE_SAF -> "SAF"
+                UniversalFileClassifier.SOURCE_ALL_FILES -> "AllFiles"
+                else -> "MediaStore"
+            }
             Text(
                 text = "${item.mediaKind}$extSuffix · $sourceLabel · $statusLabel · ${formatBytes(item.sizeBytes)}",
                 style = MaterialTheme.typography.bodySmall,
